@@ -1,0 +1,15 @@
+**
+!LICENSE
+!Dockerfile
+!requirements.txt
+!alembic.ini
+!app/
+!app/**
+!migrations/
+!migrations/**
+!sandbox/
+!sandbox/Dockerfile
+!sandbox/requirements.txt
+!sandbox/supervisor.py
+**/__pycache__/
+**/*.pyc

@@ -1,0 +1,93 @@
+from pathlib import PurePosixPath
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import AwareDatetime, AfterValidator, BaseModel, ConfigDict, Field, field_validator
+
+
+def validate_path(value: str) -> str:
+    parts = value.split("/")
+    if (
+        not value
+        or len(value.encode()) > 1024
+        or any(not part or part in {".", ".."} or len(part.encode()) > 255 for part in parts)
+        or any(ord(char) < 32 or ord(char) == 127 or char == "\\" for char in value)
+        or PurePosixPath(value).is_absolute()
+    ):
+        raise ValueError("Use a relative file path with no empty or parent components")
+    return value
+
+
+FilePath = Annotated[str, AfterValidator(validate_path)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("*")
+    @classmethod
+    def valid_text(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Requests may not contain NUL characters")
+        value.encode("utf-8")
+        return value
+
+
+class RunRequest(Input):
+    language: Literal["python", "node", "shell"]
+    code: str = Field(min_length=1, max_length=262_144)
+
+
+class FileWrite(Input):
+    kind: Literal["write"]
+    path: FilePath
+    text: str = Field(max_length=262_144)
+
+
+class FileEdit(Input):
+    kind: Literal["edit"]
+    path: FilePath
+    old_text: str = Field(min_length=1, max_length=262_144)
+    new_text: str = Field(max_length=262_144)
+
+
+class FileRemove(Input):
+    kind: Literal["remove"]
+    path: FilePath
+
+
+class FileImport(Input):
+    kind: Literal["import"]
+    path: FilePath
+    url: str = Field(min_length=1, max_length=8192)
+
+
+class FileExport(Input):
+    kind: Literal["export"]
+    path: FilePath
+    url: str = Field(min_length=1, max_length=8192)
+
+
+FileRequest = Annotated[
+    FileWrite | FileEdit | FileRemove | FileImport | FileExport,
+    Field(discriminator="kind"),
+]
+
+
+class OperationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    conversation_id: UUID
+    kind: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    result: dict | None
+    created_at: AwareDatetime
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime | None
+
+
+class FileInfo(BaseModel):
+    path: str
+    size: int
+    sha256: str

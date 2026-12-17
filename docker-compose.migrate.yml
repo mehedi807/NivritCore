@@ -1,0 +1,15 @@
+x-database-environment: &database-environment
+  DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+
+services:
+  migrate:
+    image: nivritcore-api:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    command: ["alembic", "upgrade", "head"]
+    env_file:
+      - .env
+    environment:
+      <<: *database-environment

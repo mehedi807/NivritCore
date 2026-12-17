@@ -1,0 +1,78 @@
+# API guide
+
+Send an `Authorization: Bearer <gateway token>` header with every `/api/v1` request. If your application shares a token across users, check conversation ownership before calling NivritCore.
+
+## Generate and download a file
+
+Set `gateway_token` to the token configured for your application. Create a conversation and assign the returned ID to `conversation_id`.
+
+```sh
+api_url=http://127.0.0.1:8000/api/v1
+auth="Authorization: Bearer $gateway_token"
+curl -fsS -X POST "$api_url/conversations" -H "$auth"
+```
+
+Submit a Python run. Reuse the same idempotency key and request body if you need to retry this submission.
+
+```sh
+conversation_url="$api_url/conversations/$conversation_id"
+request_key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+curl -fsS -i -X POST "$conversation_url/runs" \
+  -H "$auth" \
+  -H "Idempotency-Key: $request_key" \
+  -H "Content-Type: application/json" \
+  --data '{"language":"python","code":"from pathlib import Path\nPath(\"hello.txt\").write_text(\"Hello from NivritCore!\\n\")"}'
+```
+
+Set `operation_id` to the operation ID in the response. Poll until its status is `succeeded` or `failed`. Download the file on success.
+
+```sh
+curl -fsS "$conversation_url/operations/$operation_id" -H "$auth"
+curl -fsS "$conversation_url/file?path=hello.txt" -H "$auth" -o hello.txt
+```
+
+## Endpoints
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /health` | Check PostgreSQL connectivity |
+| `POST /api/v1/conversations` | Create a conversation |
+| `GET /api/v1/conversations/{id}` | Read conversation metadata |
+| `DELETE /api/v1/conversations/{id}` | Revoke access and queue deletion from object storage |
+| `POST /api/v1/conversations/{id}/runs` | Submit `language` (`python`, `node`, or `shell`) and `code` |
+| `POST /api/v1/conversations/{id}/file-operations` | Submit a file change or transfer |
+| `GET /api/v1/conversations/{id}/operations/{op}` | Get the status and result of an operation |
+| `GET /api/v1/conversations/{id}/files` | List paths, byte counts, and SHA-256 digests |
+| `GET /api/v1/conversations/{id}/file?path=…` | Download a file. Set `view_image=true` to display a raster image inline |
+| `GET /api/v1/runtime` | List installed runtimes and tool versions across live workers |
+| `GET /api/v1/tools` | Retrieve function definitions for tool calling |
+
+Requests for a missing conversation or one owned by another application return `404`. The owning application receives `410 conversation_expired` or `410 conversation_deleted` when applicable.
+
+`GET /api/v1/runtime` returns a JSON object mapping each tool name to its version string across live workers. Its keys are the union of the tools reported by live workers. When versions differ across workers, each tool's value is the minimum version. It returns `503 worker_unavailable` when no live worker is registered.
+
+### Submission and retries
+
+The run and file-operation endpoints require `Idempotency-Key`. The server returns `202 Accepted` for queued or running work and includes an operation URL in `Location`. Resubmitting the same key and body returns the existing operation. Changing the body while reusing the key returns `409`. Follow `Retry-After` when polling or retrying after `503 busy`. Each conversation's queue runs in submission order.
+
+Run results report the exit code when available, stdout, stderr, truncation flags, and paths created, modified, or deleted. A program that exits with an error can still save valid file changes. Time, memory, and size limit failures preserve the last committed version of the workspace. If the worker stops before recording a result, the operation ends with `interrupted`. Subsequent submissions with the same key return that status.
+
+### File operations
+
+| `kind` | Required fields |
+| --- | --- |
+| `write` | `path`, `text` |
+| `edit` | `path`, `old_text`, `new_text`. The old text must occur exactly once |
+| `remove` | `path` |
+| `import` | Destination `path` and HTTPS download `url` |
+| `export` | Source `path` and HTTPS upload `url` that accepts PUT |
+
+The worker accepts transfer URLs for hosts listed in `TRANSFER_HOSTS`. [Transfer configuration](../deploy/README.md#configuration)
+
+### Tool calling
+
+When adapting `GET /api/v1/tools` to a model provider, attach the conversation ID and gateway token in your application. Supply an idempotency key for runs and file operations. For `view_image`, fetch the file with `view_image=true` and pass the response as image input to the model.
+
+## Rendering and Office files
+
+Use Pango with the bundled Noto fonts to render English, Bangla, Hindi, and Arabic to PDFs or images. To add text to video, render it with Pango and use the resulting image in FFmpeg. The sandbox image includes Python libraries for Office documents, PDFs, and images, and LibreOffice for headless conversion. For non-English Office content, set the language, paragraph direction, and font in the document, then preview it in the intended viewer. Layout and font rendering vary across viewers.

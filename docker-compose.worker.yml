@@ -1,0 +1,66 @@
+x-database-environment: &database-environment
+  DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+
+x-service-environment: &service-environment
+  <<: *database-environment
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_REGION: ${S3_REGION:-auto}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+  TOTAL_WORKER_SLOTS: ${TOTAL_WORKER_SLOTS:-}
+  PER_WORKER_SLOTS: ${PER_WORKER_SLOTS:-}
+  WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-}
+  WORKER_STALE_SECONDS: ${WORKER_STALE_SECONDS:-}
+  MAX_QUEUED_PER_CONVERSATION: ${MAX_QUEUED_PER_CONVERSATION:-}
+  MAX_RUN_SECONDS: ${MAX_RUN_SECONDS:-}
+  MAX_FILE_BYTES: ${MAX_FILE_BYTES:-}
+  MAX_SAVED_BYTES: ${MAX_SAVED_BYTES:-}
+  MAX_SAVED_FILES: ${MAX_SAVED_FILES:-}
+  MAX_OUTPUT_BYTES: ${MAX_OUTPUT_BYTES:-}
+  RETENTION_DAYS: ${RETENTION_DAYS:-}
+  RETRY_AFTER_SECONDS: ${RETRY_AFTER_SECONDS:-}
+
+services:
+  sandbox-check:
+    image: nivritcore-sandbox:local
+    build:
+      context: .
+      dockerfile: sandbox/Dockerfile
+    command: ["--tools"]
+    runtime: runsc
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  worker:
+    image: nivritcore-worker:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    env_file:
+      - .env
+    environment:
+      <<: *service-environment
+      WORK_ROOT: ${WORK_ROOT:-/var/lib/nivritcore}
+      TRANSFER_HOSTS: ${TRANSFER_HOSTS:-[]}
+      TRANSFER_TIMEOUT_SECONDS: ${TRANSFER_TIMEOUT_SECONDS:-}
+      SANDBOX_MEMORY_BYTES: ${SANDBOX_MEMORY_BYTES:-}
+      SANDBOX_SCRATCH_BYTES: ${SANDBOX_SCRATCH_BYTES:-}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-}
+      SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-}
+      SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${WORK_ROOT:-/var/lib/nivritcore}:${WORK_ROOT:-/var/lib/nivritcore}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker", "--health"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    depends_on:
+      sandbox-check:
+        condition: service_completed_successfully
