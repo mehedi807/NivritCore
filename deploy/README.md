@@ -4,6 +4,10 @@
 
 Start with a dedicated Linux host with at least two vCPUs, 2 GB of RAM, and 4 GB of swap on SSD. Install Docker Engine and Compose, then register the gVisor `runsc` runtime. [gVisor installation for Docker](https://gvisor.dev/docs/user_guide/quick_start/docker/)
 
+### Provisioning a host
+
+Before the first deploy, run `bash scripts/bootstrap.sh api` on the API host or `bash scripts/bootstrap.sh worker` on a worker host. The script is idempotent, assumes the SSH user has passwordless sudo, and does not write secrets or change SSH settings. It installs Docker, `ufw` allowing only port 22 (SSH), and `fail2ban`; worker hosts also install gVisor. It creates `/opt/nivritcore`, and worker hosts also create `/var/lib/nivritcore`.
+
 ### Database
 
 `DATABASE_URL` points at any PostgreSQL server reachable over the network with SSL, whether managed or self-hosted. Use the form `postgresql+asyncpg://user:password@host:5432/database?ssl=require`. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) do not require SSL; every other host requires SSL, and `?ssl=require` is honored explicitly.

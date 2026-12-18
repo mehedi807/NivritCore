@@ -23,7 +23,7 @@ x-service-environment: &service-environment
 
 services:
   api:
-    image: nivritcore-api:local
+    image: ${NIVRITCORE_API_IMAGE:-nivritcore-api:local}
     build:
       context: .
       dockerfile: Dockerfile

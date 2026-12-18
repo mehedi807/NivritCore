@@ -23,7 +23,7 @@ x-service-environment: &service-environment
 
 services:
   sandbox-check:
-    image: nivritcore-sandbox:local
+    image: ${NIVRITCORE_SANDBOX_IMAGE:-nivritcore-sandbox:local}
     build:
       context: .
       dockerfile: sandbox/Dockerfile
@@ -35,7 +35,7 @@ services:
       - /tmp
 
   worker:
-    image: nivritcore-worker:local
+    image: ${NIVRITCORE_WORKER_IMAGE:-nivritcore-worker:local}
     build:
       context: .
       dockerfile: Dockerfile
@@ -52,6 +52,7 @@ services:
       SANDBOX_CPUS: ${SANDBOX_CPUS:-}
       SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-}
       SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-}
+      SANDBOX_IMAGE: ${NIVRITCORE_SANDBOX_IMAGE:-nivritcore-sandbox:local}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${WORK_ROOT:-/var/lib/nivritcore}:${WORK_ROOT:-/var/lib/nivritcore}
