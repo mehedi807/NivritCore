@@ -53,6 +53,13 @@ Poll the operation URL returned in `Location`. Once the run succeeds, download `
 | [Deployment guide](deploy/README.md) | Configuration, nginx, Cloudflare Tunnel, testing a running stack |
 | [Security](docs/SECURITY.md) | Isolation model and private vulnerability reporting |
 
+## CI and releases
+
+- Unit tests run on pull requests and pushes to `main`.
+- Pushing a `v*` tag builds and publishes `ghcr.io/<owner>/nivritcore-{api,worker,sandbox}:<tag>` and `:latest` for `linux/amd64` and `linux/arm64`.
+- After the first release, make each package public once under Settings → Packages → package → Change visibility. Private packages require a `read:packages` token to pull.
+- Live and sandbox smoke tests are not run in CI because they need gVisor, PostgreSQL, and the full stack.
+
 ## Contributing
 
 Contributions are welcome. Open an issue before a large change, keep changes small, and run `python -m unittest discover -s tests -v` before submitting a pull request. Report security issues privately as described in [docs/SECURITY.md](docs/SECURITY.md).

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  compose-config:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql+asyncpg://u:p@127.0.0.1:5432/db
+      GATEWAY_TOKENS: '{"ci":"0123456789abcdef0123456789abcdef0123456789"}'
+      S3_ENDPOINT_URL: https://example.invalid
+      S3_BUCKET: ci-bucket
+      S3_REGION: auto
+      S3_ACCESS_KEY_ID: ci-access-key
+      S3_SECRET_ACCESS_KEY: ci-secret-key
+      TRANSFER_HOSTS: "[]"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create empty .env for compose env_file
+        run: touch .env
+      - name: Validate compose files
+        run: |
+          docker compose -f docker-compose.api.yml config -q
+          docker compose -f docker-compose.worker.yml config -q
+          docker compose -f docker-compose.migrate.yml config -q
