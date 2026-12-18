@@ -1,25 +1,38 @@
 # NivritCore
 
-NivritCore is a self-hosted code execution service for AI applications. It runs Python, JavaScript, and Bash in gVisor containers and exposes an HTTP API for submitting code, fetching results, and transferring files.
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.14-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-005571?logo=fastapi&logoColor=white)
+![gVisor](https://img.shields.io/badge/sandbox-gVisor-orange.svg)
+
+A self-hosted code execution service for AI applications. It runs Python, JavaScript, and Bash in gVisor containers and exposes an HTTP API for submitting code, fetching results, and transferring files.
 
 Each conversation has a workspace at `/workspace`. Its files persist between runs in S3-compatible storage. Each run starts a fresh process.
 
+- Runs code under gVisor with no network access
+- Persists per-conversation files in S3-compatible storage
+- Durable PostgreSQL queue with idempotent runs and multiple workers
+- REST API plus LLM tool definitions from `GET /api/v1/tools`
+
 ## Quick start
 
-Use a dedicated Linux host with Docker Engine, Docker Compose, and gVisor registered as the `runsc` runtime. You’ll also need a PostgreSQL server reachable over the network with SSL (managed or self-hosted) and an S3-compatible bucket. [gVisor setup](https://gvisor.dev/docs/user_guide/quick_start/docker/) · [Host and storage configuration](deploy/README.md#configuration)
-
-Set `DATABASE_URL`, `GATEWAY_TOKENS`, and the `S3_*` settings in `.env`. Point `DATABASE_URL` at any PostgreSQL server reachable over the network with SSL. Generate gateway tokens with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`.
+Use a dedicated Linux host with Docker Engine, Docker Compose, and gVisor registered as the `runsc` runtime. You'll also need an S3-compatible bucket and a PostgreSQL database. [gVisor setup](https://gvisor.dev/docs/user_guide/quick_start/docker/) · [Host and storage configuration](deploy/README.md#configuration)
 
 ```sh
+cp .env.example .env
+# Set DATABASE_URL, GATEWAY_TOKENS, and the S3_* settings in .env
+# Generate secrets with: python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+
 docker compose -f docker-compose.migrate.yml run --rm migrate
-docker compose -f docker-compose.api.yml up --build -d --wait --wait-timeout 120
-docker compose -f docker-compose.worker.yml up --build -d
+docker compose -f docker-compose.api.yml up -d --build
+docker compose -f docker-compose.worker.yml up -d --build
+
 curl -fsS http://127.0.0.1:8000/health
 ```
 
 ## Run a program
 
-Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway token. Create a conversation with `POST /api/v1/conversations`. Send the request below to `POST /api/v1/conversations/{id}/runs` with a unique `Idempotency-Key` header.
+Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway token. Create a conversation with `POST /api/v1/conversations`, then send the request below to `POST /api/v1/conversations/{id}/runs` with a unique `Idempotency-Key` header.
 
 ```json
 {
@@ -28,12 +41,22 @@ Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway 
 }
 ```
 
-Poll the operation URL returned in `Location`. Once the run succeeds, download `hello.txt` from `GET /api/v1/conversations/{id}/file?path=hello.txt`. [Full curl example](docs/API.md#generate-and-download-a-file)
+Poll the operation URL returned in `Location`. Once the run succeeds, download `hello.txt` from `GET /api/v1/conversations/{id}/file?path=hello.txt`.
+
+[Full curl example](docs/API.md#generate-and-download-a-file)
 
 ## Documentation
 
-- [API guide](docs/API.md) for authentication, run results, file transfers, and tool calling.
-- [Deployment guide](deploy/README.md) for configuration, nginx, Cloudflare Tunnel, and testing a running stack.
-- [Security](docs/SECURITY.md) for the isolation model and private vulnerability reporting.
+| Guide | Contents |
+| --- | --- |
+| [API guide](docs/API.md) | Authentication, run results, file transfers, tool calling |
+| [Deployment guide](deploy/README.md) | Configuration, nginx, Cloudflare Tunnel, testing a running stack |
+| [Security](docs/SECURITY.md) | Isolation model and private vulnerability reporting |
 
-[Apache 2.0](LICENSE)
+## Contributing
+
+Contributions are welcome. Open an issue before a large change, keep changes small, and run `python -m unittest discover -s tests -v` before submitting a pull request. Report security issues privately as described in [docs/SECURITY.md](docs/SECURITY.md).
+
+## License
+
+Apache 2.0 — see [LICENSE](LICENSE).
