@@ -6,7 +6,7 @@ Start with a dedicated Linux host with at least two vCPUs, 2 GB of RAM, and 4 GB
 
 ### Provisioning a host
 
-Before the first deploy, run `bash scripts/bootstrap.sh api` on the API host or `bash scripts/bootstrap.sh worker` on a worker host. The script is idempotent, assumes the SSH user has passwordless sudo, and does not write secrets or change SSH settings. It installs Docker, `ufw` allowing only port 22 (SSH), and `fail2ban`; worker hosts also install gVisor. It creates `/opt/nivritcore`, and worker hosts also create `/var/lib/nivritcore`.
+Before the first deploy, prepare the host: allow only port 22 (SSH) in `ufw`, install `fail2ban`, create `/opt/nivritcore` for the deploy user, and on worker hosts also register gVisor and create `/var/lib/nivritcore`. The deploy user needs passwordless sudo.
 
 ### Database
 
