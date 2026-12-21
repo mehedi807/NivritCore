@@ -12,6 +12,23 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: nivritcore
+          POSTGRES_PASSWORD: test-password
+          POSTGRES_DB: nivritcore_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nivritcore -d nivritcore_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://nivritcore:test-password@127.0.0.1:5432/nivritcore_test
+      NIVRITCORE_TEST_DATABASE_URL: postgresql+asyncpg://nivritcore:test-password@127.0.0.1:5432/nivritcore_test
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -19,7 +36,9 @@ jobs:
           python-version: "3.14"
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Run unit tests
+      - name: Migrate test database
+        run: alembic upgrade head
+      - name: Run tests
         run: python -m unittest discover -s tests -v
 
   compose-config:

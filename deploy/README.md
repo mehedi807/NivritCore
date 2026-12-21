@@ -12,6 +12,8 @@ Before the first deploy, prepare the host: allow only port 22 (SSH) in `ufw`, in
 
 `DATABASE_URL` points at any PostgreSQL server reachable over the network with SSL, whether managed or self-hosted. Use the form `postgresql+asyncpg://user:password@host:5432/database?ssl=require`. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) do not require SSL; every other host requires SSL, and `?ssl=require` is honored explicitly.
 
+The API opens one additional PostgreSQL connection per API process to listen for operation completion notifications. Use a direct PostgreSQL endpoint or a connection pooler in session mode. The API reconnects after interruptions, and operation status requests still check the database at their wait deadline while notifications are unavailable.
+
 Copy `.env.example` to `.env`. Set `DATABASE_URL` and pair each application ID with its own token in `GATEWAY_TOKENS`. Keep the application ID when rotating its token so it retains access to its conversations.
 
 Configure a dedicated, unversioned S3-compatible bucket and scope the credentials to listing, reading, writing, and deleting objects in that bucket. For Cloudflare R2, use the endpoint `https://<account-id>.r2.cloudflarestorage.com`, region `auto`, and a bucket-scoped Object Read & Write token. Set the `S3_*` variables in `.env`. To enable URL transfers, set `TRANSFER_HOSTS` to a JSON array of the exact public HTTPS hostnames your application uses for downloads and uploads. [R2 API tokens](https://developers.cloudflare.com/r2/api/s3/tokens/)
@@ -31,6 +33,7 @@ Set `WORK_ROOT` to an absolute staging path on the Docker host. Allow for approx
 | `HOST_PORT` | 8000 on loopback |
 | `WORK_ROOT` | `/var/lib/nivritcore` |
 | `MAX_RUN_SECONDS` | 300 |
+| `MAX_WAIT_SECONDS` | 60 (allowed range 1–110) |
 | `MAX_FILE_BYTES` | 200,000,000 |
 | `MAX_SAVED_BYTES` | 500,000,000 per conversation |
 | `MAX_SAVED_FILES` | 2,048 per conversation |
@@ -64,19 +67,23 @@ Keep NivritCore bound to loopback and give the reverse proxy a DNS name. Your ap
 
 Install [nginx.conf](nginx.conf) as a site on the same host. Replace the hostname and certificate paths, then validate the configuration with `nginx -t` before reloading nginx. Set the port in `proxy_pass` to match `HOST_PORT` if it differs from 8000. Use `https://sandbox.example.com/health` to verify connectivity.
 
+The supplied `proxy_read_timeout 70s` allows the default 60-second operation status wait. If you increase `MAX_WAIT_SECONDS`, adjust the proxy read timeout to allow the full wait plus time for the database checks and response.
+
 [nginx HTTP proxy documentation](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
 
 ### Cloudflare Tunnel
 
 Create a named tunnel and map the public DNS hostname to it. For a locally managed tunnel, place [cloudflared.yml](cloudflared.yml) in the tunnel configuration directory and replace the hostname, tunnel UUID and credentials path. For a dashboard-managed tunnel, use the same hostname and `http://127.0.0.1:8000` as its local origin. Run `cloudflared` on the NivritCore host and bypass caching for this hostname. Verify `https://sandbox.example.com/health`.
 
-The submission request returns once the operation is recorded in PostgreSQL. Poll for the result in separate requests using `Retry-After`. Each poll returns the current status while the worker continues running the program.
+The submission request returns once the operation is recorded in PostgreSQL. Use the [operation status endpoint](../docs/API.md#waiting-for-an-operation) with `wait=55` and follow `Retry-After` while the worker continues running the program. Cloudflare's default proxy read timeout is 125 seconds. Keep the configured wait and client timeout within the applicable proxy limits.
 
 [Cloudflare Tunnel routing](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/) · [Cloudflare proxy connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/)
 
 ## Test your installation
 
 From the project root, run the unit tests with `python -m unittest discover -s tests -v`. Then export `NIVRITCORE_TEST_GATEWAY_TOKEN` with a configured gateway token and run the live fixture suite against the deployed API. An optional `NIVRITCORE_TEST_SECOND_GATEWAY_TOKEN` checks access with a different application's token.
+
+To include the PostgreSQL notification integration tests, set `NIVRITCORE_TEST_DATABASE_URL` to a disposable PostgreSQL database that has been migrated with `alembic upgrade head`. The CI workflow runs these tests against its own PostgreSQL service. The live suite uses 55-second status waits by default. Pass `--wait-seconds` to test a server with a lower maximum.
 
 ```sh
 python3 tests/live.py --url http://127.0.0.1:8000 --capacity --limits

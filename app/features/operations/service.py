@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import ServiceSettings
 from app.features.conversations.models import Conversation
 from app.features.operations.models import Operation, Worker
+from app.features.operations.waits import notify_operations
 
 logger = getLogger(__name__)
 ACTIVE = ("queued", "running")
@@ -135,12 +136,20 @@ async def get_operation(
     conversation_id: UUID,
     operation_id: UUID,
 ) -> Operation:
-    conversation = await find_conversation(session, application_id, conversation_id)
-    operation = await session.scalar(
-        select(Operation).where(
-            Operation.id == operation_id, Operation.conversation_id == conversation_id
+    # Read access and operation state from the same snapshot during concurrent deletion.
+    row = (
+        await session.execute(
+            select(Conversation, Operation)
+            .outerjoin(
+                Operation,
+                (Operation.conversation_id == Conversation.id) & (Operation.id == operation_id),
+            )
+            .where(Conversation.id == conversation_id, Conversation.application_id == application_id)
         )
-    )
+    ).one_or_none()
+    if row is None:
+        raise ServiceError(404, "conversation_not_found", "Conversation not found")
+    conversation, operation = row
     if operation is None:
         require_active(conversation, settings)
         raise ServiceError(404, "operation_not_found", "Operation not found")
@@ -163,14 +172,21 @@ async def delete_conversation(
         if operation is not None:
             return operation
     conversation.state = "deleted"
-    await session.execute(
+    failed = await session.scalars(
         update(Operation)
         .where(Operation.conversation_id == conversation_id, Operation.status == "queued")
         .values(
             status="failed", payload={}, result={"reason": "conversation_deleted"},
             finished_at=datetime.now(UTC),
         )
+        .returning(Operation.id)
     )
+    running = await session.scalars(
+        select(Operation.id).where(
+            Operation.conversation_id == conversation_id, Operation.status == "running",
+        )
+    )
+    await notify_operations(session, [*failed, *running])
     operation = Operation(conversation_id=conversation_id, kind="purge")
     session.add(operation)
     await session.commit()

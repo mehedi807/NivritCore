@@ -102,6 +102,7 @@ class WorkerSettings(ServiceSettings):
 
 
 class Settings(ServiceSettings):
+    max_wait_seconds: int = Field(default=60, ge=1, le=110)
     gateway_tokens: dict[str, SecretStr] = Field(min_length=1)
 
     @field_validator("gateway_tokens")

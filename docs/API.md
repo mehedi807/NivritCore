@@ -27,7 +27,7 @@ curl -fsS -i -X POST "$conversation_url/runs" \
 Set `operation_id` to the operation ID in the response. Poll until its status is `succeeded` or `failed`. Download the file on success.
 
 ```sh
-curl -fsS "$conversation_url/operations/$operation_id" -H "$auth"
+curl -fsS "$conversation_url/operations/$operation_id?wait=55" -H "$auth"
 curl -fsS "$conversation_url/file?path=hello.txt" -H "$auth" -o hello.txt
 ```
 
@@ -41,7 +41,7 @@ curl -fsS "$conversation_url/file?path=hello.txt" -H "$auth" -o hello.txt
 | `DELETE /api/v1/conversations/{id}` | Revoke access and queue deletion from object storage |
 | `POST /api/v1/conversations/{id}/runs` | Submit `language` (`python`, `node`, or `shell`) and `code` |
 | `POST /api/v1/conversations/{id}/file-operations` | Submit a file change or transfer |
-| `GET /api/v1/conversations/{id}/operations/{op}` | Get the status and result of an operation |
+| `GET /api/v1/conversations/{id}/operations/{op}` | Get the status and result of an operation, optionally waiting for completion |
 | `GET /api/v1/conversations/{id}/files` | List paths, byte counts, and SHA-256 digests |
 | `GET /api/v1/conversations/{id}/file?path=…` | Download a file. Set `view_image=true` to display a raster image inline |
 | `GET /api/v1/runtime` | List installed runtimes and tool versions across live workers |
@@ -56,6 +56,17 @@ Requests for a missing conversation or one owned by another application return `
 The run and file-operation endpoints require `Idempotency-Key`. The server returns `202 Accepted` for queued or running work and includes an operation URL in `Location`. Resubmitting the same key and body returns the existing operation. Changing the body while reusing the key returns `409`. Follow `Retry-After` when polling or retrying after `503 busy`. Each conversation's queue runs in submission order.
 
 Run results report the exit code when available, stdout, stderr, truncation flags, and paths created, modified, or deleted. A program that exits with an error can still save valid file changes. Time, memory, and size limit failures preserve the last committed version of the workspace. If the worker stops before recording a result, the operation ends with `interrupted`. Subsequent submissions with the same key return that status.
+
+### Waiting for an operation
+
+The operation status endpoint accepts an optional integer query parameter `wait`, in seconds. Omit it or set it to `0` for an immediate `200 OK` response with the current operation. A positive value waits up to the requested duration, limited by `MAX_WAIT_SECONDS` (60 by default). Invalid values return `422`.
+
+| Response | Meaning |
+| --- | --- |
+| `200 OK` | With a positive wait, the operation has reached `succeeded` or `failed` and the body contains its result. With a zero wait, the operation may still be active. |
+| `202 Accepted` | The wait elapsed and the operation is still `queued` or `running`. The body contains its current status, with `Location` pointing to the operation URL and `Retry-After: 1`. |
+
+Active responses include `Retry-After: 1`. Gateways can request `GET …/operations/{op}?wait=55` using a client timeout longer than 55 seconds. Follow `Retry-After` and repeat the request to the same operation URL while the body status is active. Choose a smaller wait if the server has a lower configured maximum. Stop on a terminal status or a conversation access error. The normal ownership and expiry checks apply throughout the wait, including the ability to monitor a purge operation after its conversation has been deleted or expired. A disconnected request can be retried using the same operation URL.
 
 ### File operations
 

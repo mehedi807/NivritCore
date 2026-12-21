@@ -6,7 +6,8 @@ from urllib.parse import quote
 from uuid import UUID
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Header, Response
+from fastapi import APIRouter, Header, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 
 from app.core.dependencies import AppSettings, ApplicationID, DatabaseSession
@@ -59,15 +60,64 @@ async def change_file(
     return operation_response(response, operation)
 
 
-@router.get(CONVERSATION + "/operations/{operation_id}")
+async def wake_on_disconnect(request: Request, event: asyncio.Event) -> None:
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            event.set()
+            return
+
+
+@router.get(
+    CONVERSATION + "/operations/{operation_id}",
+    responses={202: {"model": OperationResponse, "description": "Operation still active after waiting"}},
+)
 async def operation_status(
-    conversation_id: UUID, operation_id: UUID, response: Response,
-    application_id: ApplicationID, session: DatabaseSession, settings: AppSettings,
+    conversation_id: UUID, operation_id: UUID, request: Request, response: Response,
+    application_id: ApplicationID, settings: AppSettings,
+    wait: Annotated[int, Query(ge=0, description="Seconds to wait for completion, up to MAX_WAIT_SECONDS")] = 0,
 ) -> OperationResponse:
-    operation = await service.get_operation(session, settings, application_id, conversation_id, operation_id)
+    if wait > settings.max_wait_seconds:
+        raise RequestValidationError([{"loc": ("query", "wait"), "type": "less_than_equal"}])
+
+    async def current_operation() -> OperationResponse:
+        async with request.app.state.session_factory() as session:
+            operation = await service.get_operation(
+                session, settings, application_id, conversation_id, operation_id
+            )
+            return OperationResponse.model_validate(operation)
+
+    if wait:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        with request.app.state.operation_events.register(operation_id) as event:
+            disconnect = asyncio.create_task(wake_on_disconnect(request, event))
+            try:
+                while True:
+                    # Clear before reading so a commit during the check cannot lose its wakeup.
+                    event.clear()
+                    operation = await current_operation()
+                    remaining = deadline - loop.time()
+                    if operation.status not in service.ACTIVE or remaining <= 0 or disconnect.done():
+                        break
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=remaining)
+                    except TimeoutError:
+                        pass
+                    if disconnect.done():
+                        break
+            finally:
+                disconnect.cancel()
+                await asyncio.gather(disconnect, return_exceptions=True)
+    else:
+        operation = await current_operation()
+
     if operation.status in service.ACTIVE:
         response.headers["Retry-After"] = "1"
-    return OperationResponse.model_validate(operation)
+        if wait:
+            response.status_code = 202
+            response.headers["Location"] = f"/api/v1/conversations/{conversation_id}/operations/{operation_id}"
+    return operation
 
 
 @router.delete(CONVERSATION, status_code=202)

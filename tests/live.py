@@ -19,11 +19,12 @@ MAX_SAVED_BYTES = 500_000_000
 
 
 class API:
-    def __init__(self, url: str, token: str):
+    def __init__(self, url: str, token: str, wait_seconds: int = 55):
         self.url = url.rstrip("/")
         self.token = token
+        self.wait_seconds = wait_seconds
 
-    def request(self, method, path, payload=None, *, key=None, expect=200, raw=False):
+    def request(self, method, path, payload=None, *, key=None, expect=200, raw=False, timeout=20):
         headers = {"Authorization": f"Bearer {self.token}"}
         body = None
         if payload is not None:
@@ -32,7 +33,7 @@ class API:
         if key is not None:
             headers["Idempotency-Key"] = key
         request = Request(self.url + path, data=body, headers=headers, method=method)
-        with self.open_response(request) as response:
+        with self.open_response(request, timeout) as response:
             assert response.status in (expect if isinstance(expect, tuple) else (expect,)), (
                 method, path, response.status, response.read(1024).decode(errors="replace")
             )
@@ -40,9 +41,9 @@ class API:
             return content if raw else json.loads(content)
 
     @staticmethod
-    def open_response(request):
+    def open_response(request, timeout):
         try:
-            return urlopen(request, timeout=20)
+            return urlopen(request, timeout=timeout)
         except HTTPError as error:
             return error
 
@@ -51,14 +52,14 @@ class API:
         return self.request("POST", path, payload, key=key or str(uuid4()), expect=(200, 202))
 
     def wait(self, conversation, operation, reason=None):
-        path = f"{conversation}/operations/{operation['id']}"
+        path = f"{conversation}/operations/{operation['id']}?wait={self.wait_seconds}"
         until = time.monotonic() + 480
         while time.monotonic() < until:
-            current = self.request("GET", path)
+            current = self.request("GET", path, expect=(200, 202), timeout=max(20, self.wait_seconds + 10))
             if current["status"] in ("succeeded", "failed"):
                 assert current["result"]["reason"] == reason, current["result"]
                 return current
-            time.sleep(0.5)
+            time.sleep(1)
         raise AssertionError(f"Operation {operation['id']} did not finish")
 
     def run(self, conversation, code, *, language="python", reason=None):
@@ -236,6 +237,7 @@ with open('startup-fixture.bin', 'wb') as file:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--wait-seconds", type=int, default=55, help="operation status wait per request")
     parser.add_argument("--long-run", action="store_true", help="include a roughly five-minute run")
     parser.add_argument("--capacity", action="store_true", help="verify busy on a server configured with one slot")
     parser.add_argument("--limits", action="store_true", help="include the sandbox memory-limit probe")
@@ -243,7 +245,9 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep the fixtures for a restart check")
     parser.add_argument("--resume", help="verify files in a previously kept conversation")
     args = parser.parse_args()
-    api = API(args.url, os.environ["NIVRITCORE_TEST_GATEWAY_TOKEN"])
+    if not 0 <= args.wait_seconds <= 110:
+        parser.error("--wait-seconds must be between 0 and 110")
+    api = API(args.url, os.environ["NIVRITCORE_TEST_GATEWAY_TOKEN"], args.wait_seconds)
     if args.resume:
         assert api.read("/api/v1/conversations/" + args.resume, "sample.txt") == b"Edited text\n"
         print("Saved files survived the restart")

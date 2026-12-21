@@ -14,6 +14,7 @@ from app.features.conversations.models import Conversation
 from app.features.operations import jobs
 from app.features.operations.models import Operation
 from app.features.operations.storage import Storage
+from app.features.operations.waits import notify_operations
 from app.workers import sandboxes
 
 logger = logging.getLogger("nivritcore.worker")
@@ -66,6 +67,7 @@ async def finish(
                     Operation.conversation_id == conversation.id, Operation.id != operation.id
                 )
             )
+        await notify_operations(session, (updated,))
 
 
 def process_job(

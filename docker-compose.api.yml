@@ -20,6 +20,7 @@ x-service-environment: &service-environment
   MAX_OUTPUT_BYTES: ${MAX_OUTPUT_BYTES:-}
   RETENTION_DAYS: ${RETENTION_DAYS:-}
   RETRY_AFTER_SECONDS: ${RETRY_AFTER_SECONDS:-}
+  MAX_WAIT_SECONDS: ${MAX_WAIT_SECONDS:-}
 
 services:
   api:

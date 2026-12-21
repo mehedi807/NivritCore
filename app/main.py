@@ -17,6 +17,7 @@ from app.core.dependencies import DatabaseSession
 from app.features.conversations.router import router as conversations_router
 from app.features.operations.router import router as operations_router
 from app.features.operations.service import ServiceError
+from app.features.operations.waits import OperationEvents
 
 
 @asynccontextmanager
@@ -25,9 +26,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = make_engine(settings)
     app.state.settings = settings
     app.state.session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    events = OperationEvents()
+    app.state.operation_events = events
+    listener = asyncio.create_task(events.listen(engine, settings))
     try:
         yield
     finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
         await engine.dispose()
 
 
