@@ -4,6 +4,7 @@ fonttools==4.69.1
 imageio==2.39.0
 imageio-ffmpeg==0.8.2
 lxml==6.2.1
+markitdown==0.1.10
 matplotlib==3.11.2
 numpy==2.5.5
 opencv-python-headless==5.1.0.95
