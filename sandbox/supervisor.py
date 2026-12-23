@@ -246,6 +246,8 @@ def execute(spec: dict, code: bytes) -> dict:
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
     }
+    if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+        environment["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
     result = {"reason": None}
     with tempfile.TemporaryFile(dir=TMP) as source:
         source.write(code)
