@@ -6,7 +6,7 @@ Each gateway token identifies a calling application. The API checks that the app
 
 Keep the storage bucket private. Direct file delivery uses the trusted AI backend's credentials for the shared storage bucket. These credentials permit access across the bucket, so grant them only to applications trusted with every file in that bucket. The backend authorizes and serves files to its users.
 
-The worker uses the Docker socket to start a gVisor container per run. Containers have a read-only root filesystem, networking disabled, and limits on CPU, memory, writable space, process count, and captured output. The container supervisor starts the program under an unprivileged UID and terminates its child processes before collecting the workspace. Mounts are scoped to the inputs and outputs for that run. Store credentials in the API and worker configuration, outside those mounts.
+The worker uses the Docker socket to start a gVisor container per active conversation. Containers have a read-only root filesystem, networking disabled, and limits on CPU, memory, writable space, process count, and captured output. The container supervisor starts the program under an unprivileged UID and terminates its child processes before collecting the workspace. Mounts are scoped to the inputs and outputs for that conversation. Store credentials in the API and worker configuration, outside those mounts.
 
 Workers are trusted components: they hold the Docker socket and must run only on operator-controlled hosts.
 

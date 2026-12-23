@@ -7,7 +7,7 @@ import boto3
 from botocore.config import Config
 
 from app.core.config import ServiceSettings, WorkerSettings
-from app.features.operations.schemas import FileInfo
+from app.features.operations.schemas import FileInfo, FileMetadata
 
 CHUNK_BYTES = 262_144
 
@@ -44,14 +44,18 @@ def file_info(settings: ServiceSettings, conversation_id: UUID, path: str, info:
     return FileInfo(path=path, **info, url=url)
 
 
-def changed_files(settings: ServiceSettings, conversation_id: UUID, before: dict, after: dict) -> dict:
+def file_metadata(path: str, info: dict) -> dict:
+    return FileMetadata(path=path, **info).model_dump()
+
+
+def changed_files(before: dict, after: dict) -> dict:
     return {
         "created": [
-            file_info(settings, conversation_id, path, after[path]).model_dump()
+            file_metadata(path, after[path])
             for path in sorted(after.keys() - before.keys())
         ],
         "changed": [
-            file_info(settings, conversation_id, path, after[path]).model_dump()
+            file_metadata(path, after[path])
             for path in sorted(before.keys() & after.keys()) if before[path] != after[path]
         ],
         "deleted": sorted(before.keys() - after.keys()),

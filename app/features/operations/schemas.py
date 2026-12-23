@@ -62,8 +62,27 @@ class FileImport(Input):
     url: str = Field(min_length=1, max_length=8192)
 
 
+class FileRead(Input):
+    kind: Literal["read"]
+    path: FilePath
+
+
+class FileView(Input):
+    kind: Literal["view"]
+    path: FilePath
+
+
+class FileGet(Input):
+    kind: Literal["get"]
+    path: FilePath
+
+
+class FileList(Input):
+    kind: Literal["list"]
+
+
 FileRequest = Annotated[
-    FileWrite | FileEdit | FileRemove | FileImport,
+    FileWrite | FileEdit | FileRemove | FileImport | FileRead | FileView | FileGet | FileList,
     Field(discriminator="kind"),
 ]
 
@@ -81,8 +100,11 @@ class OperationResponse(BaseModel):
     finished_at: AwareDatetime | None
 
 
-class FileInfo(BaseModel):
+class FileMetadata(BaseModel):
     path: str
     size: int
     sha256: str
+
+
+class FileInfo(FileMetadata):
     url: str

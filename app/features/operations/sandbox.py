@@ -102,14 +102,6 @@ def is_running(name: str) -> bool:
     return bool(state and state.get("Running"))
 
 
-def write_config(directory: Path, settings: WorkerSettings) -> None:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory.chmod(0o700)
-    draft = directory / "config.tmp"
-    draft.write_text(json.dumps({"idle_seconds": settings.sandbox_idle_seconds}))
-    draft.replace(directory / "config.json")
-
-
 def wait_ready(container: Sandbox, timeout: int = STARTUP_SECONDS) -> None:
     deadline = time.monotonic() + timeout
     while True:
@@ -125,24 +117,36 @@ def wait_ready(container: Sandbox, timeout: int = STARTUP_SECONDS) -> None:
 
 def ensure(
     worker_id: UUID, conversation_id: UUID, settings: WorkerSettings, prepare=None,
+    snapshot_id: UUID | None = None,
 ) -> Sandbox:
     container = handle(settings, conversation_id)
     state = inspect(container.name)
     if state is not None and state.get("Running"):
-        write_config(container.input, settings)
         container.output.mkdir(mode=0o700, parents=True, exist_ok=True)
         return handle(settings, conversation_id)
-    docker("rm", "-f", container.name, required=False)
-    for directory in (container.input, container.output):
-        if directory.exists():
-            shutil.rmtree(directory)
-        directory.mkdir(mode=0o700, parents=True)
-        directory.chmod(0o700)
-    if prepare is not None:
+    baseline = container.output / f"files-{snapshot_id}" if snapshot_id is not None else None
+    if baseline is not None and not baseline.is_dir():
+        raise SandboxError("The local workspace snapshot is missing")
+    removed = docker("rm", "-f", container.name, required=False)
+    if removed.returncode and b"No such container" not in removed.stderr:
+        raise SandboxError("Docker could not remove the stopped sandbox")
+    if container.input.exists():
+        shutil.rmtree(container.input)
+    container.input.mkdir(mode=0o700, parents=True)
+    container.output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for item in container.output.iterdir():
+        if item != baseline:
+            if item.is_dir() and not item.is_symlink():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
+    if baseline is not None:
+        shutil.copytree(baseline, container.input / "files")
+        (container.input / "baseline").write_text(str(snapshot_id))
+    elif prepare is not None:
         prepare(container.input)
     else:
         (container.input / "files").mkdir(mode=0o700)
-    write_config(container.input, settings)
     try:
         docker(
             "create", f"--name={container.name}",
@@ -154,7 +158,10 @@ def ensure(
         docker("start", container.name)
         wait_ready(container)
     except SandboxError:
-        stop(container)
+        if baseline is None:
+            stop(container)
+        else:
+            docker("rm", "-f", container.name, required=False)
         raise
     return handle(settings, conversation_id, created=True)
 
@@ -216,7 +223,9 @@ def stop(container: Sandbox | str) -> None:
     while time.monotonic() < deadline and is_running(container.name):
         time.sleep(POLL_SECONDS)
     docker("stop", "--time=5", container.name, required=False)
-    docker("rm", "-f", container.name, required=False)
+    removed = docker("rm", "-f", container.name, required=False)
+    if removed.returncode and b"No such container" not in removed.stderr:
+        raise SandboxError("Docker could not remove the sandbox")
     shutil.rmtree(container.input, ignore_errors=True)
     shutil.rmtree(container.output, ignore_errors=True)
     try:

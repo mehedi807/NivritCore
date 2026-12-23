@@ -24,13 +24,22 @@ curl -fsS -i -X POST "$conversation_url/runs" \
   --data '{"language":"python","code":"from pathlib import Path\nPath(\"hello.txt\").write_text(\"Hello from NivritCore!\\n\")"}'
 ```
 
-Set `operation_id` to the operation ID in the response. Poll until its status is `succeeded` or `failed`. On success, the returned file reference identifies the object already saved in storage.
+Set `operation_id` to the operation ID in the response. Poll until its status is `succeeded` or `failed`. On success, `result.files.created` lists the new workspace files. Submit an explicit file delivery operation for the intended user-facing file.
 
 ```sh
 curl -fsS "$conversation_url/operations/$operation_id?wait=55" -H "$auth"
 ```
 
-Created and changed files contain a reference with this shape:
+```sh
+request_key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+curl -fsS -i -X POST "$conversation_url/file-operations" \
+  -H "$auth" \
+  -H "Idempotency-Key: $request_key" \
+  -H "Content-Type: application/json" \
+  --data '{"kind":"get","path":"hello.txt"}'
+```
+
+Poll the returned operation URL. The successful `get_file` result contains `result.file` with this shape:
 
 ```json
 {
@@ -43,7 +52,7 @@ Created and changed files contain a reference with this shape:
 
 The returned URL contains the storage endpoint, bucket, and object key. Your trusted AI backend can use its existing storage credentials to authenticate a GET request to this URL. When using an S3 SDK, extract the bucket and key from the URL and call `GetObject` using the existing storage client. The URL has no embedded signature or expiry. No additional NivritCore request or backend-specific bucket setting is needed after operation completion.
 
-Object references remain usable while the object exists. An edit or removal can cause the previous object to be pruned when it is no longer referenced by the conversation. Direct storage reads do not extend conversation retention.
+Object references remain usable while the object exists. An edit or removal can cause the previous object to be pruned when the workspace is next checkpointed. Direct storage reads do not extend conversation retention.
 
 ## Endpoints
 
@@ -54,10 +63,10 @@ Object references remain usable while the object exists. An edit or removal can 
 | `GET /api/v1/conversations/{id}` | Read conversation metadata |
 | `DELETE /api/v1/conversations/{id}` | Revoke access and queue deletion from object storage |
 | `POST /api/v1/conversations/{id}/runs` | Submit `language` (`python`, `node`, or `shell`) and `code` |
-| `POST /api/v1/conversations/{id}/file-operations` | Submit a file change or import |
+| `POST /api/v1/conversations/{id}/file-operations` | Submit a file operation |
 | `GET /api/v1/conversations/{id}/operations/{op}` | Get the status and result of an operation, optionally waiting for completion |
-| `GET /api/v1/conversations/{id}/files` | List file metadata and storage references |
-| `GET /api/v1/conversations/{id}/file?path=…` | Look up file metadata and its storage reference |
+| `GET /api/v1/conversations/{id}/files` | List current file metadata |
+| `GET /api/v1/conversations/{id}/file?path=…` | Look up current file metadata |
 | `GET /api/v1/runtime` | List installed runtimes and tool versions across live workers |
 | `GET /api/v1/tools` | Retrieve function definitions for tool calling |
 
@@ -69,7 +78,7 @@ Requests for a missing conversation or one owned by another application return `
 
 The run and file-operation endpoints require `Idempotency-Key`. The server returns `202 Accepted` for queued or running work and includes an operation URL in `Location`. Resubmitting the same key and body returns the existing operation. Changing the body while reusing the key returns `409`. Follow `Retry-After` when polling or retrying after `503 busy`. Each conversation's queue runs in submission order.
 
-Run results report the exit code when available, stdout, stderr, truncation flags, and `result.files`. Its `created` and `changed` arrays contain file references, and its `deleted` array contains relative paths. A program that exits with an error can still save valid file changes. Time, memory, and size limit failures preserve the last committed version of the workspace. If the worker stops before recording a result, the operation ends with `interrupted`. Subsequent submissions with the same key return that status.
+Run results report the exit code when available, stdout, stderr, truncation flags, and `result.files`. Its `created` and `changed` arrays contain path, size and SHA-256 metadata, and its `deleted` array contains relative paths. A program that exits with an error can still keep valid workspace changes. Time, memory, and size limit failures preserve the last committed version of the workspace. If the worker stops before recording a result, the operation ends with `interrupted`. Unexpected worker or host failures may lose workspace changes made since the last checkpoint. Subsequent submissions with the same key return that status.
 
 ### Waiting for an operation
 
@@ -90,12 +99,16 @@ Active responses include `Retry-After: 1`. Gateways can request `GET …/operati
 | `edit` | `path`, `old_text`, `new_text`. The old text must occur exactly once |
 | `remove` | `path` |
 | `import` | Destination `path` and HTTPS download `url` |
+| `list` | None |
+| `read` | `path` (UTF-8 text up to 1 MiB) |
+| `view` | `path` (image up to 5 MiB) |
+| `get` | `path` (deliver a file to the user) |
 
-Successful write, edit, and import operations also return `result.file` with the saved object's reference, including when its content is unchanged. The worker accepts import URLs for hosts listed in `TRANSFER_HOSTS`. [Transfer configuration](../deploy/README.md#configuration)
+Successful write, edit, and import operations return `result.file` with path, size and SHA-256, including when its content is unchanged. List returns `result.files` as an array of metadata. Read returns `result.text` and view returns `result.content` encoded as Base64, with `result.encoding` set to `base64`. Only `get` returns a storage URL in `result.file`. The worker checkpoints files before normal idle shutdown or eviction and restores the checkpoint when a conversation opens a new sandbox. The worker accepts import URLs for hosts listed in `TRANSFER_HOSTS`. [Transfer configuration](../deploy/README.md#configuration)
 
 ### Tool calling
 
-When adapting `GET /api/v1/tools` to a model provider, attach the conversation ID and gateway token in your application. Supply an idempotency key for runs and file operations. Implement `read_file` and `view_image` by retrieving bytes directly from storage using the file reference returned by operations or metadata lookup. For `view_image`, validate the supported raster image type and pass the bytes as image input to the model.
+When adapting `GET /api/v1/tools` to a model provider, attach the conversation ID and gateway token in your application. Supply an idempotency key for runs and file operations. Map `list_files`, `read_file`, `view_image`, and `get_file` to the `list`, `read`, `view`, and `get` file operation kinds. Poll for operation completion. Decode `view_image` content, validate the supported raster image type, and pass the bytes as image input to the model. Use `get_file` only when delivering an artifact to the user, and use the returned storage reference in the trusted backend to serve it.
 
 ## Rendering and Office files
 

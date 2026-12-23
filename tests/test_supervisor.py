@@ -44,7 +44,6 @@ class SupervisorTests(unittest.TestCase):
             patch.object(supervisor, "TMP", self.tmp),
             patch.object(supervisor, "READY", self.output / "ready"),
             patch.object(supervisor, "SHUTDOWN", self.output / "shutdown"),
-            patch.object(supervisor, "CONFIG", self.input / "config.json"),
             patch.object(supervisor, "UID", uid),
             patch.dict(supervisor.COMMANDS, {"python": [sys.executable, "-"]}),
         ]

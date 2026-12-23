@@ -1,5 +1,9 @@
 import hashlib
+import base64
 import io
+import json
+import os
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -15,6 +19,7 @@ from app.core.config import WorkerSettings
 from app.features.operations import jobs, sandbox, service, transfers
 from app.features.operations.schemas import validate_path
 from app.features.operations.storage import Storage, file_info, validate_manifest
+from test_supervisor import supervisor
 
 
 def settings(**overrides):
@@ -52,104 +57,140 @@ class OperationTests(unittest.TestCase):
         self.settings = settings()
         self.storage = MemoryStorage()
         self.conversation_id = uuid4()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        root.chmod(0o755)
+        self.container = sandbox.Sandbox(self.conversation_id, "test", root / "in", root / "out")
+        self.workspace = root / "workspace"
+        self.scratch = root / "tmp"
+        for path in (self.container.input, self.container.output, self.workspace, self.scratch):
+            path.mkdir()
+        self.baseline = None
+        self.snapshot_id = None
+        self.uploaded = set()
+        self.initialized = False
+        self.manifest = {}
+        patches = [
+            patch.object(supervisor, "INPUT", self.container.input),
+            patch.object(supervisor, "OUTPUT", self.container.output),
+            patch.object(supervisor, "WORKSPACE", self.workspace),
+            patch.object(supervisor, "TMP", self.scratch),
+            patch.object(supervisor, "UID", os.getuid()),
+            patch.dict(supervisor.COMMANDS, {"python": [sys.executable, "-"]}),
+            patch.object(sandbox, "ensure", side_effect=self.ensure),
+            patch.object(sandbox, "handle", return_value=self.container),
+            patch.object(sandbox, "is_running", return_value=True),
+            patch.object(sandbox, "submit", side_effect=self.submit),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
 
-    def job(self, kind, payload, manifest=None):
-        with tempfile.TemporaryDirectory() as root:
-            return jobs.execute(
-                self.settings, self.storage, self.conversation_id, uuid4(),
-                kind, payload, manifest or {}, Path(root),
-            )
+    def ensure(self, worker_id, conversation_id, settings, prepare, snapshot_id=None):
+        if not self.initialized:
+            prepare(self.container.input)
+            supervisor.restore(self.container.input / "files")
+            self.initialized = True
+        return self.container
 
-    def test_write_edit_remove_and_purge(self):
+    def submit(self, container, operation_id, spec, timeout):
+        spec = dict(spec, operation_id=str(operation_id))
+        request = container.input / f"job-{operation_id}.json"
+        request.write_text(json.dumps(spec))
+        self.baseline = supervisor.process_job(request, spec, self.baseline)
+        return json.loads((container.output / f"outcome-{operation_id}.json").read_text())
+
+    def job(self, kind, payload):
+        operation_id = uuid4()
+        result, files = jobs.execute(
+            self.settings, self.storage, self.conversation_id, operation_id,
+            kind, payload, self.manifest, snapshot_id=self.snapshot_id,
+            uploaded_digests=self.uploaded,
+        )
+        if kind in jobs.MUTATING and result["reason"] in (None, "code_error"):
+            self.snapshot_id = operation_id
+        if kind == "get" and result["reason"] is None:
+            self.uploaded.add(result["file"]["sha256"])
+        self.manifest = files
+        return result, files
+
+    def test_write_edit_read_list_get_remove_and_purge(self):
         result, saved = self.job("write", {"path": "docs/file.txt", "text": "hello\r\n"})
-        self.assertIsNone(result["reason"])
         created = result["file"]
-        digest = hashlib.sha256(b"hello\r\n").hexdigest()
-        key = f"conversations/{self.conversation_id}/{digest}"
         self.assertEqual(created, {
-            "path": "docs/file.txt", "size": 7, "sha256": digest,
-            "url": f"https://example.r2.cloudflarestorage.com/testing/{key}",
+            "path": "docs/file.txt", "size": 7,
+            "sha256": hashlib.sha256(b"hello\r\n").hexdigest(),
         })
         self.assertEqual(result["files"]["created"], [created])
-        repeated, _ = self.job("write", {"path": "docs/file.txt", "text": "hello\r\n"}, saved)
-        self.assertEqual(repeated["file"], created)
+        repeated, _ = self.job("write", {"path": "docs/file.txt", "text": "hello\r\n"})
         self.assertEqual(repeated["files"]["created"], [])
         self.assertEqual(repeated["files"]["changed"], [])
-        result, edited = self.job(
-            "edit", {"path": "docs/file.txt", "old_text": "hello\r\n", "new_text": "hi\n"}, saved,
-        )
+        result, _ = self.job("edit", {"path": "docs/file.txt", "old_text": "hello\r\n", "new_text": "hi\n"})
         self.assertEqual(result["files"]["changed"], [result["file"]])
-        self.assertNotEqual(result["file"]["url"], created["url"])
-        self.assertEqual(self.storage.objects[self.conversation_id, edited["docs/file.txt"]["sha256"]], b"hi\n")
-        result, empty = self.job("remove", {"path": "docs/file.txt"}, edited)
+        self.assertEqual(self.job("read", {"path": "docs/file.txt"})[0]["text"], "hi\n")
+        self.assertEqual(self.job("list", {})[0]["files"], [result["file"]])
+        self.assertEqual(self.storage.objects, {})
+        exported, _ = self.job("get", {"path": "docs/file.txt"})
+        digest = result["file"]["sha256"]
+        self.assertEqual(exported["file"]["url"], f"https://example.r2.cloudflarestorage.com/testing/conversations/{self.conversation_id}/{digest}")
+        self.assertEqual(self.storage.objects[self.conversation_id, digest], b"hi\n")
+        with patch.object(self.storage, "put", wraps=self.storage.put) as put:
+            self.job("get", {"path": "docs/file.txt"})
+            put.assert_not_called()
+        result, empty = self.job("remove", {"path": "docs/file.txt"})
         self.assertEqual(empty, {})
         self.assertEqual(result["files"]["deleted"], ["docs/file.txt"])
         other = uuid4()
         self.storage.objects[other, "digest"] = b"private"
-        result, _ = self.job("purge", {}, empty)
+        result, _ = self.job("purge", {})
         self.assertIsNone(result["reason"])
         self.assertEqual(self.storage.objects, {(other, "digest"): b"private"})
 
     def test_failed_edit_preserves_manifest(self):
         _, saved = self.job("write", {"path": "file.txt", "text": "aaa"})
-        result, unchanged = self.job(
-            "edit", {"path": "file.txt", "old_text": "aa", "new_text": "b"}, saved,
-        )
+        result, unchanged = self.job("edit", {"path": "file.txt", "old_text": "aa", "new_text": "b"})
         self.assertEqual(result["reason"], "edit_conflict")
         self.assertEqual(saved, unchanged)
         self.assertNotIn("file", result)
+        self.assertEqual(self.job("read", {"path": "file.txt"})[0]["text"], "aaa")
 
-    def test_import_returns_uploaded_object_reference(self):
+    def test_import_is_local(self):
         def download(settings, url, path):
             path.write_bytes(b"imported")
-
         with patch.object(jobs, "transfer_file", side_effect=download):
-            result, saved = self.job("import", {"path": "upload.txt", "url": "https://files.example.org/file"})
+            result, _ = self.job("import", {"path": "upload.txt", "url": "https://files.example.org/file"})
         self.assertIsNone(result["reason"])
         self.assertEqual(result["files"]["created"], [result["file"]])
-        self.assertEqual(self.storage.objects[self.conversation_id, saved["upload.txt"]["sha256"]], b"imported")
+        self.assertEqual(self.job("read", {"path": "upload.txt"})[0]["text"], "imported")
+        self.assertEqual(self.storage.objects, {})
 
-    def test_run_restores_and_persists_changed_files(self):
-        _, saved = self.job("write", {"path": "file.txt", "text": "before"})
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            container = SimpleNamespace(
-                input=root / "in", output=root / "out", created=True,
-            )
+    def test_image_view_returns_local_bytes(self):
+        image = b"\x89PNG\r\n\x1a\nexample"
+        with patch.object(jobs, "transfer_file", side_effect=lambda settings, url, path: path.write_bytes(image)):
+            self.job("import", {"path": "image.png", "url": "https://files.example.org/image"})
+        result, _ = self.job("view", {"path": "image.png"})
+        self.assertEqual(result["encoding"], "base64")
+        self.assertEqual(base64.b64decode(result["content"]), image)
+        self.assertNotIn("url", result["file"])
+        self.assertEqual(self.storage.objects, {})
 
-            def fake_ensure(worker_id, conversation_id, settings, prepare=None):
-                container.input.mkdir()
-                container.output.mkdir()
-                if prepare is not None:
-                    prepare(container.input)
-                return container
-
-            def fake_submit(handle, operation_id, spec, timeout):
-                self.assertEqual((handle.input / "files" / "file.txt").read_text(), "before")
-                output = handle.output / f"files-{operation_id}"
-                output.mkdir()
-                (output / "file.txt").write_text("after")
-                return {"reason": "code_error", "stdout": "", "stderr": "test failure"}
-
-            with (
-                patch.object(sandbox, "ensure", side_effect=fake_ensure),
-                patch.object(sandbox, "submit", side_effect=fake_submit),
-            ):
-                result, after = self.job("run", {"language": "python", "code": "example"}, saved)
+    def test_run_restores_checkpoint_and_keeps_changes_local(self):
+        content = b"before"
+        digest = hashlib.sha256(content).hexdigest()
+        self.storage.objects[self.conversation_id, digest] = content
+        self.manifest = {"file.txt": {"size": len(content), "sha256": digest}}
+        self.uploaded = {digest}
+        result, after = self.job("run", {"language": "python", "code": "from pathlib import Path; assert Path('file.txt').read_text() == 'before'; Path('file.txt').write_text('after'); raise ValueError()"})
         self.assertEqual(result["reason"], "code_error")
-        self.assertEqual(
-            result["files"]["changed"],
-            [file_info(self.settings, self.conversation_id, "file.txt", after["file.txt"]).model_dump()],
-        )
-        self.assertEqual(self.storage.objects[self.conversation_id, after["file.txt"]["sha256"]], b"after")
+        self.assertEqual(result["files"]["changed"], [{"path": "file.txt", **after["file.txt"]}])
+        self.assertEqual(self.storage.objects, {(self.conversation_id, digest): content})
+        self.assertEqual(self.job("read", {"path": "file.txt"})[0]["text"], "after")
 
     def test_failed_run_keeps_previous_files(self):
         _, saved = self.job("write", {"path": "file.txt", "text": "before"})
-        with (
-            patch.object(sandbox, "ensure", return_value=SimpleNamespace()),
-            patch.object(sandbox, "submit", return_value={"reason": "memory_limit"}),
-        ):
-            result, after = self.job("run", {"language": "python", "code": "example"}, saved)
+        with patch.object(sandbox, "submit", return_value={"reason": "memory_limit"}):
+            result, after = self.job("run", {"language": "python", "code": "example"})
         self.assertEqual(result["reason"], "memory_limit")
         self.assertEqual(saved, after)
 

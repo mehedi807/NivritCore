@@ -24,8 +24,6 @@ OUTPUT = Path("/nivrit-output")
 TMP = Path("/tmp")
 READY = OUTPUT / "ready"
 SHUTDOWN = OUTPUT / "shutdown"
-CONFIG = INPUT / "config.json"
-DEFAULT_IDLE_SECONDS = 600
 POLL_SECONDS = 0.1
 COMMANDS = {
     "python": ["/usr/local/bin/python", "-"],
@@ -91,7 +89,7 @@ def normalize() -> None:
         path = Path(folder)
         for name in files:
             item = path / name
-            if item.is_symlink():
+            if not stat.S_ISREG(item.lstat().st_mode):
                 item.unlink()
             else:
                 own_and_mode(item, 0o640)
@@ -386,9 +384,54 @@ def write_outcome(operation_id: str, result: dict) -> None:
     draft.replace(OUTPUT / f"outcome-{operation_id}.json")
 
 
+def change_file(spec: dict) -> dict:
+    relative = spec["path"]
+    if not valid_relative(relative):
+        return {"reason": "invalid_path"}
+    target = WORKSPACE / relative
+    kind = spec["kind"]
+    # The previous job has been normalized and its child processes stopped.
+    if any(parent.is_symlink() for parent in target.parents if parent != WORKSPACE):
+        return {"reason": "invalid_path"}
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        return {"reason": "invalid_path"}
+    if kind in ("edit", "remove") and not target.is_file():
+        return {"reason": "file_not_found"}
+    try:
+        if kind == "remove":
+            target.unlink()
+        elif kind == "edit":
+            if target.stat().st_size > 1_048_576:
+                return {"reason": "size_limit"}
+            original = target.read_text(encoding="utf-8", newline="")
+            old = spec["old_text"]
+            start = original.find(old)
+            if start < 0 or original.find(old, start + 1) >= 0:
+                return {"reason": "edit_conflict", "message": "Choose original text that matches exactly once in the file"}
+            target.write_text(original[:start] + spec["new_text"] + original[start + len(old):], encoding="utf-8", newline="")
+        elif kind in ("write", "import"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "write":
+                target.write_text(spec["text"], encoding="utf-8", newline="")
+            else:
+                shutil.copyfile(INPUT / f"import-{spec['operation_id']}", target)
+        else:
+            return {"reason": "invalid_operation"}
+    except UnicodeDecodeError:
+        return {"reason": "invalid_text"}
+    except (FileExistsError, NotADirectoryError, IsADirectoryError):
+        return {"reason": "invalid_path"}
+    except OSError:
+        return {"reason": "size_limit"}
+    return {"reason": None}
+
+
 def process_job(path: Path, spec: dict, baseline: str | None) -> str | None:
     operation_id = str(spec["operation_id"])
-    result = execute(spec, spec["code"].encode("utf-8"))
+    if spec.get("kind", "run") == "run":
+        result = execute(spec, spec["code"].encode("utf-8"))
+    else:
+        result = change_file(spec)
     destination = OUTPUT / f"files-{operation_id}"
     if result["reason"] in (None, "code_error"):
         remove_path(destination)
@@ -418,14 +461,6 @@ def process_job(path: Path, spec: dict, baseline: str | None) -> str | None:
     return baseline
 
 
-def idle_seconds() -> int:
-    try:
-        value = int(json.loads(CONFIG.read_text()).get("idle_seconds", DEFAULT_IDLE_SECONDS))
-    except (OSError, ValueError, TypeError):
-        return DEFAULT_IDLE_SECONDS
-    return max(1, value)
-
-
 def pending_jobs() -> list[Path]:
     jobs = []
     for path in INPUT.glob("job-*.json"):
@@ -453,10 +488,9 @@ def main() -> None:
     READY.unlink(missing_ok=True)
     SHUTDOWN.unlink(missing_ok=True)
     restore(INPUT / "files")
+    saved_baseline = INPUT / "baseline"
+    baseline = saved_baseline.read_text() if saved_baseline.is_file() else None
     READY.write_text(str(os.getpid()))
-    limit = idle_seconds()
-    baseline = None
-    last_activity = time.monotonic()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, handle_signal)
     while not STOP:
@@ -490,12 +524,9 @@ def main() -> None:
                         pass
                     kill_children()
                     reap_children()
-                last_activity = time.monotonic()
                 if STOP or SHUTDOWN.exists():
                     break
             continue
-        if time.monotonic() - last_activity >= limit:
-            break
         time.sleep(POLL_SECONDS)
     kill_children()
     reap_children()

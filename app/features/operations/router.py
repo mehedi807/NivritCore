@@ -8,9 +8,9 @@ from fastapi.exceptions import RequestValidationError
 
 from app.core.dependencies import AppSettings, ApplicationID, DatabaseSession
 from app.features.operations import service
-from app.features.operations.models import Operation
-from app.features.operations.schemas import FileInfo, FilePath, FileRequest, OperationResponse, RunRequest
-from app.features.operations.storage import file_info
+from app.features.operations.models import Operation, Sandbox
+from app.features.operations.schemas import FileMetadata, FilePath, FileRequest, OperationResponse, RunRequest
+from app.features.operations.storage import file_metadata
 from app.features.operations.tools import TOOLS
 
 router = APIRouter()
@@ -123,14 +123,16 @@ async def delete_conversation(
 @router.get(CONVERSATION + "/files")
 async def list_files(
     conversation_id: UUID, application_id: ApplicationID, session: DatabaseSession, settings: AppSettings,
-) -> list[FileInfo]:
+) -> list[FileMetadata]:
     conversation = await service.find_conversation(session, application_id, conversation_id, lock=True)
     service.require_active(conversation, settings)
     conversation.last_used_at = datetime.now(UTC)
+    workspace = await session.get(Sandbox, conversation_id)
+    files = workspace.files if workspace is not None else conversation.files
     await session.commit()
     return [
-        file_info(settings, conversation_id, path, info)
-        for path, info in sorted(conversation.files.items())
+        file_metadata(path, info)
+        for path, info in sorted(files.items())
     ]
 
 
@@ -138,15 +140,17 @@ async def list_files(
 async def read_file(
     conversation_id: UUID, path: FilePath, application_id: ApplicationID, session: DatabaseSession,
     settings: AppSettings,
-) -> FileInfo:
+) -> FileMetadata:
     conversation = await service.find_conversation(session, application_id, conversation_id, lock=True)
     service.require_active(conversation, settings)
-    info = conversation.files.get(path)
+    workspace = await session.get(Sandbox, conversation_id)
+    files = workspace.files if workspace is not None else conversation.files
+    info = files.get(path)
     if info is None:
         raise service.ServiceError(404, "file_not_found", "File not found")
     conversation.last_used_at = datetime.now(UTC)
     await session.commit()
-    return file_info(settings, conversation_id, path, info)
+    return file_metadata(path, info)
 
 
 @router.get("/runtime")

@@ -66,7 +66,7 @@ async def main():
         )
         registered = True
         await prune_dead(sessions, settings)
-        await reconcile_sandboxes(sessions, settings, worker_id)
+        await reconcile_sandboxes(sessions, settings)
         await schedule(sessions, settings, storage, worker_id, tools)
     except asyncio.CancelledError:
         pass

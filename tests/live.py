@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -69,7 +69,10 @@ class API:
         return self.wait(conversation, self.submit(conversation, "run", {"language": language, "code": code}), reason)
 
     def read(self, conversation, path):
-        return self.read_object(self.request("GET", f"{conversation}/file?" + urlencode({"path": path})))
+        return self.wait(conversation, self.submit(conversation, "file", {"kind": "read", "path": path}))["result"]["text"].encode("utf-8")
+
+    def get(self, conversation, path):
+        return self.wait(conversation, self.submit(conversation, "file", {"kind": "get", "path": path}))["result"]["file"]
 
     def object_location(self, url):
         prefix = self.storage.meta.endpoint_url.rstrip("/") + "/"
@@ -108,7 +111,8 @@ def verify_files(api, conversation):
     expected = {"sample." + suffix for suffix in ("txt", "py", "pdf", "docx", "xlsx", "pptx", "png", "mp4")}
     created_files = {file["path"]: file for file in created["result"]["files"]["created"]}
     assert set(created_files) == expected
-    assert api.read_object(created_files["sample.png"]).startswith(b"\x89PNG")
+    assert all("url" not in file for file in created_files.values())
+    assert api.read_object(api.get(conversation, "sample.png")).startswith(b"\x89PNG")
     summary = json.loads(created["result"]["stdout"])
     print("Video workload:", json.dumps(summary, sort_keys=True))
     elapsed = (
@@ -142,8 +146,9 @@ def verify_files(api, conversation):
         ("sample.docx", b"PK"), ("sample.xlsx", b"PK"), ("sample.pptx", b"PK"),
         ("sample.png", b"\x89PNG"), ("sample.mp4", b"\x00\x00\x00"),
     ):
-        assert api.read_object(edited_files[name]).startswith(signature), name
-    return api.object_location(edited_files["sample.txt"]["url"])[0]
+        assert "url" not in edited_files[name]
+        assert api.read_object(api.get(conversation, name)).startswith(signature), name
+    return api.object_location(api.get(conversation, "sample.txt")["url"])[0]
 
 
 def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
@@ -157,7 +162,8 @@ def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
     completed = api.wait(conversation, initial)
     retry = api.submit(conversation, "run", payload, key)
     assert retry["id"] == completed["id"] and retry["status"] == "succeeded"
-    assert api.read_object(completed["result"]["files"]["created"][0]) == b"1"
+    assert "url" not in completed["result"]["files"]["created"][0]
+    assert api.read(conversation, "count.txt") == b"1"
     api.request(
         "POST", conversation + "/runs", {"language": "python", "code": "print('different')"},
         key=key, expect=409,
@@ -201,19 +207,21 @@ print('x' * 1100000)
     assert result["result"]["stdout_truncated"]
     if limits:
         api.run(conversation, "data=[]\nwhile True: data.append(bytearray(16 * 1024 * 1024))", reason="memory_limit")
-        api.run(conversation, "print('server still usable')")
+        api.run(conversation, "from pathlib import Path; assert Path('sample.txt').read_text() == 'Edited text\\n'; print('server still usable')")
 
 
 def verify_links(api, conversation, download):
     written = api.wait(conversation, api.submit(
         conversation, "file", {"kind": "write", "path": "direct.txt", "text": "written"},
     ))
-    assert api.read_object(written["result"]["file"]) == b"written"
+    assert "url" not in written["result"]["file"]
+    assert api.read(conversation, "direct.txt") == b"written"
     edited = api.wait(conversation, api.submit(
         conversation, "file",
         {"kind": "edit", "path": "direct.txt", "old_text": "written", "new_text": "edited"},
     ))
-    assert api.read_object(edited["result"]["file"]) == b"edited"
+    assert "url" not in edited["result"]["file"]
+    assert api.read_object(api.get(conversation, "direct.txt")) == b"edited"
     removed = api.wait(conversation, api.submit(
         conversation, "file", {"kind": "remove", "path": "direct.txt"},
     ))
@@ -222,9 +230,11 @@ def verify_links(api, conversation, download):
     if download:
         operation = api.submit(conversation, "file", {"kind": "import", "path": "uploaded.txt", "url": download})
         imported = api.wait(conversation, operation)
-        assert api.read_object(imported["result"]["file"]) == b"uploaded\n"
+        assert "url" not in imported["result"]["file"]
+        assert api.read(conversation, "uploaded.txt") == b"uploaded\n"
         edited = api.run(conversation, "from pathlib import Path\np=Path('uploaded.txt')\np.write_text(p.read_text().upper())")
-        assert api.read_object(edited["result"]["files"]["changed"][0]) == b"UPLOADED\n"
+        assert "url" not in edited["result"]["files"]["changed"][0]
+        assert api.read(conversation, "uploaded.txt") == b"UPLOADED\n"
 
 
 def verify_startup(api, conversation):
@@ -247,8 +257,8 @@ with open('startup-fixture.bin', 'wb') as file:
     started = datetime.fromisoformat(operation["result"]["code_started_at"])
     admitted = datetime.fromisoformat(operation["created_at"])
     latency = (started - admitted).total_seconds()
-    print(f"Restored sandbox startup: {latency:.3f} seconds")
-    assert latency <= 5, f"Startup after restoring 90 MB took {latency:.3f} seconds"
+    print(f"Sandbox startup after local write: {latency:.3f} seconds")
+    assert latency <= 5, f"Startup with a warm 90 MB workspace took {latency:.3f} seconds"
     reused = api.run(
         conversation,
         "from pathlib import Path\n"
@@ -269,7 +279,7 @@ def main():
     parser.add_argument("--long-run", action="store_true", help="include a roughly five-minute run")
     parser.add_argument("--capacity", action="store_true", help="verify busy on a server configured with one slot")
     parser.add_argument("--limits", action="store_true", help="include the sandbox memory-limit probe")
-    parser.add_argument("--startup", action="store_true", help="check startup latency after restoring 90 MB")
+    parser.add_argument("--startup", action="store_true", help="check startup latency with a warm 90 MB workspace")
     parser.add_argument("--keep", action="store_true", help="keep the fixtures for a restart check")
     parser.add_argument("--resume", help="verify files in a previously kept conversation")
     args = parser.parse_args()

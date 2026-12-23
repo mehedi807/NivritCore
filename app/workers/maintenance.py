@@ -8,7 +8,7 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.features.conversations.models import Conversation
-from app.features.operations.models import Operation, Worker
+from app.features.operations.models import Operation, Sandbox, Worker
 from app.features.operations.service import ACTIVE, lock_queue
 from app.features.operations.storage import Storage
 from app.workers.recovery import recover_operations
@@ -117,6 +117,7 @@ async def begin_cleanup(
             .where(
                 Conversation.storage_dirty.is_(True), Conversation.state == "active",
                 ~pending,
+                ~select(Sandbox.conversation_id).where(Sandbox.conversation_id == Conversation.id).exists(),
                 or_(Conversation.cleaning_at.is_(None), Conversation.cleaning_at <= cutoff),
             )
             .order_by(Conversation.last_used_at)

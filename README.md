@@ -7,7 +7,7 @@
 
 A self-hosted code execution service for AI applications. It runs Python, JavaScript, and Bash in gVisor containers and exposes an HTTP API for submitting code, fetching results, and transferring files.
 
-Each conversation has a workspace at `/workspace`. Its files persist between runs in S3-compatible storage. Each run starts a fresh process.
+Each conversation has a workspace at `/workspace`. Its files remain local while the sandbox is active and are saved to S3-compatible storage when it closes normally. Each run starts a fresh process.
 
 - Runs code under gVisor with no network access
 - Persists per-conversation files in S3-compatible storage
@@ -41,7 +41,7 @@ Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway 
 }
 ```
 
-Poll the operation URL returned in `Location`. Once the run succeeds, use the object reference in `result.files.created` and download `hello.txt` directly from the same S3-compatible bucket using the backend's storage credentials.
+Poll the operation URL returned in `Location`. Once the run succeeds, submit a file operation with `{"kind":"get","path":"hello.txt"}` and poll its operation URL. Use the object reference in `result.file` to download `hello.txt` from the S3-compatible bucket using the backend's storage credentials.
 
 [Full curl example](docs/API.md#generate-and-download-a-file)
 

@@ -1,3 +1,4 @@
+import base64
 from pathlib import Path
 from uuid import UUID
 
@@ -6,10 +7,14 @@ from botocore.exceptions import BotoCoreError, ClientError
 from app.core.config import WorkerSettings
 from app.features.operations import sandbox
 from app.features.operations.schemas import validate_path
-from app.features.operations.storage import Storage, changed_files, file_info, sha256_file, validate_manifest
+from app.features.operations.storage import (
+    Storage, changed_files, file_info, file_metadata, sha256_file, validate_manifest,
+)
 from app.features.operations.transfers import TransferError, transfer_file
 
-FILE_EDIT_LIMIT = 1_048_576
+FILE_READ_LIMIT = 1_048_576
+IMAGE_READ_LIMIT = 5 * 1_048_576
+MUTATING = frozenset({"run", "write", "edit", "remove", "import"})
 
 
 class FileError(Exception):
@@ -19,6 +24,8 @@ class FileError(Exception):
 
 
 def collect(path: Path, settings: WorkerSettings) -> dict:
+    if not path.is_dir():
+        raise OSError("Sandbox snapshot is missing")
     files = {}
     for item in path.rglob("*"):
         if not item.is_symlink() and item.is_file():
@@ -39,108 +46,99 @@ def prepare_input(
         storage.restore(conversation_id, info, saved / validate_path(path))
 
 
-def run_program(
-    settings: WorkerSettings, storage: Storage, conversation_id: UUID, operation_id: UUID,
-    worker_id: UUID | None, payload: dict, before: dict,
+def snapshot_path(container: sandbox.Sandbox, snapshot_id: UUID | None) -> Path:
+    if snapshot_id is None:
+        return container.input / "files"
+    return container.output / f"files-{snapshot_id}"
+
+
+def change_workspace(
+    settings: WorkerSettings, container: sandbox.Sandbox, operation_id: UUID,
+    kind: str, payload: dict, before: dict,
 ) -> tuple[dict, dict]:
     spec = {
-        "language": payload["language"],
-        "code": payload["code"],
+        "kind": kind,
+        **payload,
         "timeout_seconds": settings.max_run_seconds,
         "max_file_bytes": settings.max_file_bytes,
         "max_saved_bytes": settings.max_saved_bytes,
         "max_saved_files": settings.max_saved_files,
         "max_output_bytes": settings.max_output_bytes,
     }
-
-    def prepare(directory: Path) -> None:
-        prepare_input(settings, storage, conversation_id, before, directory)
-
-    container = sandbox.ensure(worker_id, conversation_id, settings, prepare)
-    result = sandbox.submit(container, operation_id, spec, settings.max_run_seconds + 25)
+    staged = container.input / f"import-{operation_id}"
+    try:
+        if kind == "import":
+            transfer_file(settings, spec.pop("url"), staged)
+        result = sandbox.submit(container, operation_id, spec, settings.max_run_seconds + 25)
+    finally:
+        if kind == "import":
+            staged.unlink(missing_ok=True)
     if result["reason"] not in (None, "code_error"):
         return result, before
-    output = container.output / f"files-{operation_id}"
-    try:
-        after = collect(output, settings)
-    except ValueError:
-        result["reason"] = "size_limit"
-        return result, before
-    if result["reason"] == "code_error" and any(
-        info["size"] == settings.max_file_bytes and before.get(path) != info
-        for path, info in after.items()
-    ):
-        result["reason"] = "size_limit"
-        return result, before
-    existing = {info["sha256"] for info in before.values()}
-    for path, info in after.items():
-        digest = info["sha256"]
-        if digest not in existing:
-            storage.put(conversation_id, digest, output / path)
-            existing.add(digest)
-    return result, after
+    return result, collect(snapshot_path(container, operation_id), settings)
 
 
-def edit_file(path: Path, payload: dict) -> None:
-    try:
-        text = path.read_text(encoding="utf-8", newline="")
-    except UnicodeDecodeError:
-        raise FileError("invalid_text", "The file is not UTF-8 text") from None
-    start = text.find(payload["old_text"])
-    if start < 0 or text.find(payload["old_text"], start + 1) >= 0:
-        raise FileError("edit_conflict", "Choose original text that matches exactly once in the file")
-    end = start + len(payload["old_text"])
-    path.write_text(text[:start] + payload["new_text"] + text[end:], encoding="utf-8", newline="")
-
-
-def process_file(
-    settings: WorkerSettings, storage: Storage, conversation_id: UUID,
-    kind: str, root: Path, payload: dict, before: dict,
+def read_workspace(
+    settings: WorkerSettings, storage: Storage, conversation_id: UUID, kind: str,
+    payload: dict, files: dict, source: Path, uploaded_digests: set[str],
 ) -> dict:
+    if kind == "list":
+        return {"reason": None, "files": [file_metadata(path, info) for path, info in sorted(files.items())]}
     path = validate_path(payload["path"])
-    original = before.get(path)
-    local = root / "file"
-    after = before.copy()
-    if kind in ("edit", "remove") and original is None:
+    info = files.get(path)
+    if info is None:
         raise FileError("file_not_found", "File not found")
-    if kind == "remove":
-        del after[path]
-        return after
-    if kind == "write":
-        local.write_text(payload["text"], encoding="utf-8", newline="")
-    elif kind == "edit":
-        if original["size"] > FILE_EDIT_LIMIT:
-            raise FileError("size_limit", "Edit files larger than 1 MiB from a code run")
-        storage.restore(conversation_id, original, local)
-        edit_file(local, payload)
-    elif kind == "import":
-        transfer_file(settings, payload["url"], local)
+    local = source / path
+    result = {"reason": None, "file": file_metadata(path, info)}
+    if kind == "get":
+        if info["sha256"] not in uploaded_digests:
+            storage.put(conversation_id, info["sha256"], local)
+        result["file"] = file_info(settings, conversation_id, path, info).model_dump()
+    elif kind == "read":
+        if info["size"] > FILE_READ_LIMIT:
+            raise FileError("size_limit", "Read files larger than 1 MiB using run_code")
+        try:
+            result["text"] = local.read_text(encoding="utf-8", newline="")
+        except UnicodeDecodeError:
+            raise FileError("invalid_text", "The file is not UTF-8 text") from None
+        if "\x00" in result["text"]:
+            raise FileError("invalid_text", "The file contains NUL characters")
+    elif kind == "view":
+        if info["size"] > IMAGE_READ_LIMIT:
+            raise FileError("size_limit", "Resize images larger than 5 MiB using run_code")
+        result["encoding"] = "base64"
+        result["content"] = base64.b64encode(local.read_bytes()).decode("ascii")
     else:
         raise FileError("invalid_operation", "Unknown file operation")
-    digest = sha256_file(local)
-    after[path] = {"size": local.stat().st_size, "sha256": digest}
-    validate_manifest(after, settings)
-    if not any(info["sha256"] == digest for info in before.values()):
-        storage.put(conversation_id, digest, local)
-    return after
+    return result
 
 
 def execute(
     settings: WorkerSettings, storage: Storage, conversation_id: UUID, operation_id: UUID,
-    kind: str, payload: dict, before: dict, root: Path, worker_id: UUID | None = None,
+    kind: str, payload: dict, before: dict, worker_id: UUID | None = None,
+    snapshot_id: UUID | None = None, uploaded_digests: set[str] | None = None,
 ) -> tuple[dict, dict]:
     result = {"reason": None}
     after = before
     try:
-        if kind == "run":
-            result, after = run_program(
-                settings, storage, conversation_id, operation_id, worker_id, payload, before
-            )
-        elif kind == "purge":
+        if kind == "purge":
             storage.prune(conversation_id, {})
-            after = {}
+            return result, {}
+
+        def prepare(directory: Path) -> None:
+            prepare_input(settings, storage, conversation_id, before, directory)
+
+        if snapshot_id is not None and kind not in MUTATING:
+            container = sandbox.handle(settings, conversation_id)
         else:
-            after = process_file(settings, storage, conversation_id, kind, root, payload, before)
+            container = sandbox.ensure(worker_id, conversation_id, settings, prepare, snapshot_id)
+        if kind in MUTATING:
+            result, after = change_workspace(settings, container, operation_id, kind, payload, before)
+        else:
+            result = read_workspace(
+                settings, storage, conversation_id, kind, payload, before,
+                snapshot_path(container, snapshot_id), uploaded_digests or set(),
+            )
     except FileError as exc:
         result = {"reason": exc.code, "message": str(exc)}
     except TransferError as exc:
@@ -150,10 +148,10 @@ def execute(
     except sandbox.SandboxError:
         result = {"reason": "sandbox_error", "message": "The sandbox did not return a result"}
     except (BotoCoreError, ClientError, OSError):
-        result = {"reason": "storage_error", "message": "Object storage could not complete the file operation"}
-    if kind != "purge":
-        result["files"] = changed_files(settings, conversation_id, before, after)
-    if kind in ("write", "edit", "import") and result["reason"] is None:
-        path = payload["path"]
-        result["file"] = file_info(settings, conversation_id, path, after[path]).model_dump()
+        result = {"reason": "storage_error", "message": "The file operation could not be completed"}
+    if kind in MUTATING:
+        result["files"] = changed_files(before, after)
+        if kind in ("write", "edit", "import") and result["reason"] is None:
+            path = payload["path"]
+            result["file"] = file_metadata(path, after[path])
     return result, after

@@ -1,9 +1,12 @@
 import asyncio
+import hashlib
 import json
 import os
+import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -13,12 +16,13 @@ from sqlalchemy import delete, update
 from app.core.dependencies import get_session
 from app.features.conversations.models import Conversation
 from app.features.operations import service
-from app.features.operations.models import Operation, Worker
+from app.features.operations.models import Operation, Sandbox, Worker
 from app.features.operations.waits import OperationEvents
 from app.main import app
 from app.workers.executor import finish
 from app.workers.recovery import recover_operations
 from app.workers.scheduler import claim
+from app.workers.sandboxes import cleanup
 
 
 async def fake_session():
@@ -89,7 +93,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(error["detail"], "A valid gateway token is required")
                 code, response_headers, tools = await request("GET", "/api/v1/tools", authorization)
                 self.assertEqual(code, 200)
-                self.assertEqual(len(tools), 8)
+                self.assertEqual(len(tools), 9)
+                self.assertIn("get_file", {tool["name"] for tool in tools})
                 self.assertNotIn("export_file", {tool["name"] for tool in tools})
                 self.assertEqual(response_headers[b"cache-control"], b"private, no-store")
 
@@ -117,8 +122,18 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(code, 422)
                     submit.assert_awaited_once()
+                    for kind in ("get", "read", "view", "list"):
+                        payload = {"kind": kind}
+                        if kind != "list":
+                            payload["path"] = "hello.txt"
+                        code, _, _ = await request(
+                            "POST", f"/api/v1/conversations/{conversation}/file-operations",
+                            headers, payload,
+                        )
+                        self.assertEqual(code, 202)
+                        self.assertEqual(submit.call_args.args[5:7], (kind, {k: v for k, v in payload.items() if k != "kind"}))
 
-    async def test_file_endpoints_return_storage_metadata(self):
+    async def test_file_endpoints_return_workspace_metadata(self):
         conversation_id = uuid4()
         path = f"/api/v1/conversations/{conversation_id}"
         token = "a" * 43
@@ -128,7 +143,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             state="active", last_used_at=datetime.now(UTC),
             files={"hello.txt": {"size": 5, "sha256": digest}},
         )
-        session = SimpleNamespace(commit=AsyncMock())
+        session = SimpleNamespace(commit=AsyncMock(), get=AsyncMock(return_value=None))
 
         async def metadata_session():
             yield session
@@ -147,10 +162,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             async with app.router.lifespan_context(app):
                 code, _, result = await request("GET", path + "/file?path=hello.txt", auth)
                 self.assertEqual(code, 200)
-                key = f"conversations/{conversation_id}/{digest}"
                 self.assertEqual(result, {
                     "path": "hello.txt", "size": 5, "sha256": digest,
-                    "url": f"https://example.r2.cloudflarestorage.com/testing/{key}",
                 })
                 find.assert_awaited_with(session, "backend", conversation_id, lock=True)
                 code, _, files = await request("GET", path + "/files", auth)
@@ -419,6 +432,63 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["status"], "succeeded")
         self.assertEqual(body["result"]["stdout"], "done")
+
+    async def test_live_workspace_is_reserved_and_checkpointed_before_eviction(self):
+        from test_operations import MemoryStorage, settings
+
+        data = b"local changes"
+        digest = hashlib.sha256(data).hexdigest()
+        files = {"file.txt": {"size": len(data), "sha256": digest}}
+        await finish(self.sessions, self.operation, {"reason": None}, files)
+        other_worker = uuid4()
+        other_conversation = uuid4()
+        now = datetime.now(UTC)
+        async with self.sessions.begin() as session:
+            session.add(Worker(id=other_worker, hostname="other", started_at=now, heartbeat_at=now, capacity=1, tools={}))
+            session.add(Conversation(id=other_conversation, application_id="wait-test"))
+        async def remove_other():
+            async with self.sessions.begin() as session:
+                await session.execute(delete(Operation).where(Operation.conversation_id == other_conversation))
+                await session.execute(delete(Conversation).where(Conversation.id == other_conversation))
+                await session.execute(delete(Worker).where(Worker.id == other_worker))
+        self.addAsyncCleanup(remove_other)
+        queued = await self.create_operation("queued")
+        self.assertIsNone(await claim(self.sessions, 60, other_worker))
+        next_operation, workspace = await claim(self.sessions, 60, self.worker_id)
+        self.assertEqual(next_operation.id, queued.id)
+        self.assertEqual(workspace.files, files)
+        await finish(self.sessions, next_operation, {"reason": "code_error"}, files)
+        async with self.sessions.begin() as session:
+            conversation = await session.get(Conversation, self.conversation_id)
+            self.assertEqual(conversation.files, {})
+            session.add(Operation(conversation_id=other_conversation, kind="run"))
+            await session.execute(delete(Worker).where(Worker.id == other_worker))
+        self.assertIsNone(await claim(self.sessions, 60, self.worker_id))
+        async with self.sessions() as session:
+            workspace = await session.get(Sandbox, self.conversation_id)
+            self.assertEqual(workspace.state, "dying")
+        with tempfile.TemporaryDirectory() as directory:
+            config = settings(work_root=Path(directory), sandbox_idle_seconds=1)
+            source = config.work_root / "sandboxes" / str(self.conversation_id) / "out" / f"files-{next_operation.id}"
+            source.mkdir(parents=True)
+            (source / "file.txt").write_bytes(data)
+            storage = MemoryStorage()
+            with patch("app.workers.sandboxes.sandbox.stop") as stop:
+                with patch.object(storage, "put", side_effect=OSError("temporary failure")):
+                    await cleanup(self.sessions, config, storage, self.worker_id)
+                stop.assert_not_called()
+                self.assertTrue(source.is_dir())
+                async with self.sessions() as session:
+                    self.assertEqual((await session.get(Sandbox, self.conversation_id)).state, "dying")
+                    self.assertEqual((await session.get(Conversation, self.conversation_id)).files, {})
+                await cleanup(self.sessions, config, storage, self.worker_id)
+                stop.assert_called_once()
+            self.assertEqual(storage.objects[self.conversation_id, digest], data)
+        async with self.sessions() as session:
+            self.assertIsNone(await session.get(Sandbox, self.conversation_id))
+            self.assertEqual((await session.get(Conversation, self.conversation_id)).files, files)
+        next_claim = await claim(self.sessions, 60, self.worker_id)
+        self.assertEqual(next_claim[0].conversation_id, other_conversation)
 
     async def test_recovery_notifications_require_commit(self):
         task = await self.park(self.operation.id)
