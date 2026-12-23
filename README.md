@@ -41,7 +41,7 @@ Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway 
 }
 ```
 
-Poll the operation URL returned in `Location`. Once the run succeeds, download `hello.txt` from `GET /api/v1/conversations/{id}/file?path=hello.txt`.
+Poll the operation URL returned in `Location`. Once the run succeeds, use the object reference in `result.files.created` and download `hello.txt` directly from the same S3-compatible bucket using the backend's storage credentials.
 
 [Full curl example](docs/API.md#generate-and-download-a-file)
 

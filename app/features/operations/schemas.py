@@ -62,14 +62,8 @@ class FileImport(Input):
     url: str = Field(min_length=1, max_length=8192)
 
 
-class FileExport(Input):
-    kind: Literal["export"]
-    path: FilePath
-    url: str = Field(min_length=1, max_length=8192)
-
-
 FileRequest = Annotated[
-    FileWrite | FileEdit | FileRemove | FileImport | FileExport,
+    FileWrite | FileEdit | FileRemove | FileImport,
     Field(discriminator="kind"),
 ]
 
@@ -91,3 +85,4 @@ class FileInfo(BaseModel):
     path: str
     size: int
     sha256: str
+    url: str

@@ -28,21 +28,6 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-class TimedUpload:
-    def __init__(self, file, connection: PinnedHTTPSConnection, deadline: float):
-        self.file = file
-        self.connection = connection
-        self.deadline = deadline
-
-    def read(self, size: int) -> bytes:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise TransferError("The upload exceeded the transfer timeout")
-        if self.connection.sock is not None:
-            self.connection.sock.settimeout(remaining)
-        return self.file.read(size)
-
-
 def target(url: str, settings: WorkerSettings) -> tuple[PinnedHTTPSConnection, str]:
     try:
         if any(ord(char) < 33 or ord(char) > 126 or char == "\\" for char in url):
@@ -71,27 +56,16 @@ def target(url: str, settings: WorkerSettings) -> tuple[PinnedHTTPSConnection, s
     return PinnedHTTPSConnection(host, address, settings.transfer_timeout_seconds), request_path
 
 
-def transfer_file(
-    settings: WorkerSettings, url: str, path: Path, *, upload: bool
-) -> None:
+def transfer_file(settings: WorkerSettings, url: str, path: Path) -> None:
     try:
         connection, request_path = target(url, settings)
         deadline = time.monotonic() + settings.transfer_timeout_seconds
         try:
-            if upload:
-                with path.open("rb") as file:
-                    connection.request(
-                        "PUT", request_path, body=TimedUpload(file, connection, deadline),
-                        headers={"Content-Length": str(path.stat().st_size)},
-                    )
-                response = connection.getresponse()
-            else:
-                connection.request("GET", request_path)
-                response = connection.getresponse()
+            connection.request("GET", request_path)
+            response = connection.getresponse()
             if not 200 <= response.status < 300:
                 raise TransferError(f"Transfer host returned HTTP {response.status}")
-            if not upload:
-                download(response, path, settings.max_file_bytes, deadline)
+            download(response, path, settings.max_file_bytes, deadline)
         finally:
             connection.close()
     except (OSError, http.client.HTTPException):

@@ -4,10 +4,12 @@ Use **Report a vulnerability** under the repository’s **Security** tab for pri
 
 Each gateway token identifies a calling application. The API checks that the application owns the conversation. If several users share an application's token, authorize the current user in that application before using the token. Use a TLS proxy for API traffic.
 
+Keep the storage bucket private. Direct file delivery uses the trusted AI backend's credentials for the shared storage bucket. These credentials permit access across the bucket, so grant them only to applications trusted with every file in that bucket. The backend authorizes and serves files to its users.
+
 The worker uses the Docker socket to start a gVisor container per run. Containers have a read-only root filesystem, networking disabled, and limits on CPU, memory, writable space, process count, and captured output. The container supervisor starts the program under an unprivileged UID and terminates its child processes before collecting the workspace. Mounts are scoped to the inputs and outputs for that run. Store credentials in the API and worker configuration, outside those mounts.
 
 Workers are trusted components: they hold the Docker socket and must run only on operator-controlled hosts.
 
-The worker accepts transfer URLs from exact hostnames in `TRANSFER_HOSTS`. It resolves the hostname, connects to a public IP address from that DNS response, and verifies TLS against the hostname in the URL. Redirects are rejected.
+The worker accepts import URLs from exact hostnames in `TRANSFER_HOSTS`. It resolves the hostname, connects to a public IP address from that DNS response, and verifies TLS against the hostname in the URL. Redirects are rejected.
 
 Worker logs include the operation ID, status, elapsed time, and memory usage when available. Configure the proxy and logging pipeline to exclude credentials, request and response bodies, and file contents. Use an unversioned bucket so deleting a conversation removes its objects.

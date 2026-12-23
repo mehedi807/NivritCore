@@ -62,7 +62,7 @@ async def claim(
         operation.status = "running"
         operation.started_at = datetime.now(UTC)
         operation.worker_id = worker_id
-        if operation.kind not in ("purge", "export"):
+        if operation.kind != "purge":
             conversation.storage_dirty = True
         return operation, conversation.files
 

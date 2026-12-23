@@ -75,6 +75,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         environment = {
             "DATABASE_URL": "postgresql+asyncpg://nivritcore@db/nivritcore",
             "GATEWAY_TOKENS": json.dumps({"backend": gateway_token}),
+            "S3_ENDPOINT_URL": "https://example.r2.cloudflarestorage.com",
+            "S3_BUCKET": "testing",
         }
         with (
             patch.dict(os.environ, environment),
@@ -87,7 +89,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(error["detail"], "A valid gateway token is required")
                 code, response_headers, tools = await request("GET", "/api/v1/tools", authorization)
                 self.assertEqual(code, 200)
-                self.assertEqual(len(tools), 9)
+                self.assertEqual(len(tools), 8)
+                self.assertNotIn("export_file", {tool["name"] for tool in tools})
                 self.assertEqual(response_headers[b"cache-control"], b"private, no-store")
 
                 with patch("app.features.operations.router.service.submit", new=AsyncMock(return_value=operation)) as submit:
@@ -108,6 +111,55 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(code, 413)
                     submit.assert_awaited_once()
+                    code, _, _ = await request(
+                        "POST", f"/api/v1/conversations/{conversation}/file-operations",
+                        headers, {"kind": "export", "path": "hello.txt", "url": "https://example.org"},
+                    )
+                    self.assertEqual(code, 422)
+                    submit.assert_awaited_once()
+
+    async def test_file_endpoints_return_storage_metadata(self):
+        conversation_id = uuid4()
+        path = f"/api/v1/conversations/{conversation_id}"
+        token = "a" * 43
+        auth = {"Authorization": "Bearer " + token}
+        digest = "a" * 64
+        conversation = SimpleNamespace(
+            state="active", last_used_at=datetime.now(UTC),
+            files={"hello.txt": {"size": 5, "sha256": digest}},
+        )
+        session = SimpleNamespace(commit=AsyncMock())
+
+        async def metadata_session():
+            yield session
+
+        with (
+            patch.dict(os.environ, {
+                "DATABASE_URL": "postgresql+asyncpg://nivritcore@db/nivritcore",
+                "GATEWAY_TOKENS": json.dumps({"backend": token}),
+                "S3_ENDPOINT_URL": "https://example.r2.cloudflarestorage.com",
+                "S3_BUCKET": "testing",
+            }),
+            patch.dict(app.dependency_overrides, {get_session: metadata_session}),
+            patch.object(OperationEvents, "listen", new_callable=AsyncMock),
+            patch.object(service, "find_conversation", new=AsyncMock(return_value=conversation)) as find,
+        ):
+            async with app.router.lifespan_context(app):
+                code, _, result = await request("GET", path + "/file?path=hello.txt", auth)
+                self.assertEqual(code, 200)
+                key = f"conversations/{conversation_id}/{digest}"
+                self.assertEqual(result, {
+                    "path": "hello.txt", "size": 5, "sha256": digest,
+                    "url": f"https://example.r2.cloudflarestorage.com/testing/{key}",
+                })
+                find.assert_awaited_with(session, "backend", conversation_id, lock=True)
+                code, _, files = await request("GET", path + "/files", auth)
+                self.assertEqual(code, 200)
+                self.assertEqual(files, [result])
+                code, _, _ = await request("GET", path + "/file?path=missing.txt", auth)
+                self.assertEqual(code, 404)
+                code, _, _ = await request("GET", path + "/file?path=hello.txt")
+                self.assertEqual(code, 401)
 
 
 class OperationStatusTests(unittest.IsolatedAsyncioTestCase):
@@ -122,6 +174,8 @@ class OperationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "DATABASE_URL": "postgresql+asyncpg://nivritcore@db/nivritcore",
             "GATEWAY_TOKENS": json.dumps({"backend": gateway_token}),
+            "S3_ENDPOINT_URL": "https://example.r2.cloudflarestorage.com",
+            "S3_BUCKET": "testing",
             "MAX_WAIT_SECONDS": "10",
         }))
         self.enterContext(patch.object(OperationEvents, "listen", new_callable=AsyncMock))
@@ -286,6 +340,8 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "DATABASE_URL": os.environ["NIVRITCORE_TEST_DATABASE_URL"],
             "GATEWAY_TOKENS": json.dumps({"wait-test": token, "other": "b" * 43}),
+            "S3_ENDPOINT_URL": "https://example.r2.cloudflarestorage.com",
+            "S3_BUCKET": "testing",
             "MAX_WAIT_SECONDS": "60",
             "RETENTION_DAYS": "30",
         }))

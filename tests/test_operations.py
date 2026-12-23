@@ -14,12 +14,13 @@ from botocore.stub import ANY, Stubber
 from app.core.config import WorkerSettings
 from app.features.operations import jobs, sandbox, service, transfers
 from app.features.operations.schemas import validate_path
-from app.features.operations.storage import Storage, changed_files, stream_body, validate_manifest
+from app.features.operations.storage import Storage, file_info, validate_manifest
 
 
 def settings(**overrides):
     values = {
         "database_url": "postgresql+asyncpg://nivritcore@db/nivritcore",
+        "s3_endpoint_url": "https://example.r2.cloudflarestorage.com",
         "s3_bucket": "testing",
         "s3_access_key_id": "testing",
         "s3_secret_access_key": "testing",
@@ -62,11 +63,23 @@ class OperationTests(unittest.TestCase):
     def test_write_edit_remove_and_purge(self):
         result, saved = self.job("write", {"path": "docs/file.txt", "text": "hello\r\n"})
         self.assertIsNone(result["reason"])
-        self.assertEqual(result["files"]["created"], ["docs/file.txt"])
+        created = result["file"]
+        digest = hashlib.sha256(b"hello\r\n").hexdigest()
+        key = f"conversations/{self.conversation_id}/{digest}"
+        self.assertEqual(created, {
+            "path": "docs/file.txt", "size": 7, "sha256": digest,
+            "url": f"https://example.r2.cloudflarestorage.com/testing/{key}",
+        })
+        self.assertEqual(result["files"]["created"], [created])
+        repeated, _ = self.job("write", {"path": "docs/file.txt", "text": "hello\r\n"}, saved)
+        self.assertEqual(repeated["file"], created)
+        self.assertEqual(repeated["files"]["created"], [])
+        self.assertEqual(repeated["files"]["changed"], [])
         result, edited = self.job(
             "edit", {"path": "docs/file.txt", "old_text": "hello\r\n", "new_text": "hi\n"}, saved,
         )
-        self.assertEqual(result["files"]["changed"], ["docs/file.txt"])
+        self.assertEqual(result["files"]["changed"], [result["file"]])
+        self.assertNotEqual(result["file"]["url"], created["url"])
         self.assertEqual(self.storage.objects[self.conversation_id, edited["docs/file.txt"]["sha256"]], b"hi\n")
         result, empty = self.job("remove", {"path": "docs/file.txt"}, edited)
         self.assertEqual(empty, {})
@@ -84,6 +97,17 @@ class OperationTests(unittest.TestCase):
         )
         self.assertEqual(result["reason"], "edit_conflict")
         self.assertEqual(saved, unchanged)
+        self.assertNotIn("file", result)
+
+    def test_import_returns_uploaded_object_reference(self):
+        def download(settings, url, path):
+            path.write_bytes(b"imported")
+
+        with patch.object(jobs, "transfer_file", side_effect=download):
+            result, saved = self.job("import", {"path": "upload.txt", "url": "https://files.example.org/file"})
+        self.assertIsNone(result["reason"])
+        self.assertEqual(result["files"]["created"], [result["file"]])
+        self.assertEqual(self.storage.objects[self.conversation_id, saved["upload.txt"]["sha256"]], b"imported")
 
     def test_run_restores_and_persists_changed_files(self):
         _, saved = self.job("write", {"path": "file.txt", "text": "before"})
@@ -113,7 +137,10 @@ class OperationTests(unittest.TestCase):
             ):
                 result, after = self.job("run", {"language": "python", "code": "example"}, saved)
         self.assertEqual(result["reason"], "code_error")
-        self.assertEqual(changed_files(saved, after)["changed"], ["file.txt"])
+        self.assertEqual(
+            result["files"]["changed"],
+            [file_info(self.settings, self.conversation_id, "file.txt", after["file.txt"]).model_dump()],
+        )
         self.assertEqual(self.storage.objects[self.conversation_id, after["file.txt"]["sha256"]], b"after")
 
     def test_failed_run_keeps_previous_files(self):
@@ -246,18 +273,6 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.session.add.assert_not_called()
 
 
-class StreamTests(unittest.IsolatedAsyncioTestCase):
-    async def test_stream_returns_bytes_and_closes_remote_body(self):
-        async def read_inline(function, *args):
-            return function(*args)
-
-        body = io.BytesIO(b"test bytes")
-        with patch("app.features.operations.storage.asyncio.to_thread", side_effect=read_inline):
-            chunks = [chunk async for chunk in stream_body(body)]
-        self.assertEqual(b"".join(chunks), b"test bytes")
-        self.assertTrue(body.closed)
-
-
 class StorageTests(unittest.TestCase):
     def test_s3_upload_restore_and_purge_share_tenant_prefix(self):
         storage = Storage(settings(s3_endpoint_url="https://example.r2.cloudflarestorage.com"))
@@ -266,6 +281,8 @@ class StorageTests(unittest.TestCase):
         digest = hashlib.sha256(data).hexdigest()
         prefix = f"conversations/{conversation}/"
         key = prefix + digest
+        reference = file_info(settings(), conversation, "test.txt", {"size": len(data), "sha256": digest})
+        self.assertEqual(reference.url, f"https://example.r2.cloudflarestorage.com/testing/{key}")
         with Stubber(storage.client) as adapter, tempfile.TemporaryDirectory() as root:
             source = Path(root) / "source"
             destination = Path(root) / "restored"

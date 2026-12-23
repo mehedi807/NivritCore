@@ -42,11 +42,8 @@ class ServiceSettings(DatabaseSettings):
     max_saved_files: int = Field(default=2048, ge=1, le=8192)
     max_run_seconds: int = Field(default=300, ge=1, le=3600)
     max_output_bytes: int = Field(default=65_536, ge=1, le=1_048_576)
-    s3_endpoint_url: str | None = None
-    s3_bucket: str | None = None
-    s3_region: str = "auto"
-    s3_access_key_id: SecretStr | None = None
-    s3_secret_access_key: SecretStr | None = None
+    s3_endpoint_url: str = Field(min_length=1)
+    s3_bucket: str = Field(min_length=1)
 
     @model_validator(mode="after")
     def validate_limits(self) -> "ServiceSettings":
@@ -56,7 +53,7 @@ class ServiceSettings(DatabaseSettings):
 
 
 class WorkerSettings(ServiceSettings):
-    s3_bucket: str = Field(min_length=1)
+    s3_region: str = "auto"
     s3_access_key_id: SecretStr
     s3_secret_access_key: SecretStr
     work_root: Path = Path("/var/lib/nivritcore")

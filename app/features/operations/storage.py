@@ -1,13 +1,13 @@
-import asyncio
 import hashlib
-from collections.abc import AsyncIterator
 from pathlib import Path
+from urllib.parse import quote
 from uuid import UUID
 
 import boto3
 from botocore.config import Config
 
-from app.core.config import ServiceSettings
+from app.core.config import ServiceSettings, WorkerSettings
+from app.features.operations.schemas import FileInfo
 
 CHUNK_BYTES = 262_144
 
@@ -33,20 +33,33 @@ def validate_manifest(files: dict, settings: ServiceSettings) -> None:
         raise ValueError("The conversation exceeds its total file size limit")
 
 
-def changed_files(before: dict, after: dict) -> dict:
+def object_prefix(conversation_id: UUID) -> str:
+    return f"conversations/{conversation_id}/"
+
+
+def file_info(settings: ServiceSettings, conversation_id: UUID, path: str, info: dict) -> FileInfo:
+    key = object_prefix(conversation_id) + info["sha256"]
+    endpoint = settings.s3_endpoint_url.rstrip("/")
+    url = f"{endpoint}/{quote(settings.s3_bucket, safe='')}/{quote(key)}"
+    return FileInfo(path=path, **info, url=url)
+
+
+def changed_files(settings: ServiceSettings, conversation_id: UUID, before: dict, after: dict) -> dict:
     return {
-        "created": sorted(after.keys() - before.keys()),
-        "changed": sorted(
-            path for path in before.keys() & after.keys() if before[path] != after[path]
-        ),
+        "created": [
+            file_info(settings, conversation_id, path, after[path]).model_dump()
+            for path in sorted(after.keys() - before.keys())
+        ],
+        "changed": [
+            file_info(settings, conversation_id, path, after[path]).model_dump()
+            for path in sorted(before.keys() & after.keys()) if before[path] != after[path]
+        ],
         "deleted": sorted(before.keys() - after.keys()),
     }
 
 
 class Storage:
-    def __init__(self, settings: ServiceSettings):
-        if not (settings.s3_bucket and settings.s3_access_key_id and settings.s3_secret_access_key):
-            raise ValueError("The S3 bucket and credentials are required")
+    def __init__(self, settings: WorkerSettings):
         self.bucket = settings.s3_bucket
         self.client = boto3.client(
             "s3",
@@ -68,13 +81,9 @@ class Storage:
     def check(self) -> None:
         self.client.list_objects_v2(Bucket=self.bucket, Prefix="conversations/", MaxKeys=1)
 
-    @staticmethod
-    def prefix(conversation_id: UUID) -> str:
-        return f"conversations/{conversation_id}/"
-
     def open(self, conversation_id: UUID, digest: str):
         response = self.client.get_object(
-            Bucket=self.bucket, Key=self.prefix(conversation_id) + digest
+            Bucket=self.bucket, Key=object_prefix(conversation_id) + digest
         )
         return response["Body"]
 
@@ -100,13 +109,13 @@ class Storage:
         with path.open("rb") as file:
             self.client.put_object(
                 Bucket=self.bucket,
-                Key=self.prefix(conversation_id) + digest,
+                Key=object_prefix(conversation_id) + digest,
                 Body=file,
                 ContentLength=path.stat().st_size,
             )
 
     def prune(self, conversation_id: UUID, files: dict) -> None:
-        prefix = self.prefix(conversation_id)
+        prefix = object_prefix(conversation_id)
         keep = {prefix + info["sha256"] for info in files.values()}
         pages = self.client.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket, Prefix=prefix
@@ -119,11 +128,3 @@ class Storage:
                 )
                 if result.get("Errors"):
                     raise OSError("Object storage could not delete all files")
-
-
-async def stream_body(body) -> AsyncIterator[bytes]:
-    try:
-        while chunk := await asyncio.to_thread(body.read, CHUNK_BYTES):
-            yield chunk
-    finally:
-        body.close()

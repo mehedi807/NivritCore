@@ -16,7 +16,7 @@ The API opens one additional PostgreSQL connection per API process to listen for
 
 Copy `.env.example` to `.env`. Set `DATABASE_URL` and pair each application ID with its own token in `GATEWAY_TOKENS`. Keep the application ID when rotating its token so it retains access to its conversations.
 
-Configure a dedicated, unversioned S3-compatible bucket and scope the credentials to listing, reading, writing, and deleting objects in that bucket. For Cloudflare R2, use the endpoint `https://<account-id>.r2.cloudflarestorage.com`, region `auto`, and a bucket-scoped Object Read & Write token. Set the `S3_*` variables in `.env`. To enable URL transfers, set `TRANSFER_HOSTS` to a JSON array of the exact public HTTPS hostnames your application uses for downloads and uploads. [R2 API tokens](https://developers.cloudflare.com/r2/api/s3/tokens/)
+Configure a dedicated, private, unversioned S3-compatible bucket. Set the same `S3_ENDPOINT_URL` and `S3_BUCKET` on the API and worker so both can construct object URLs. The worker requires credentials scoped to listing, reading, writing, and deleting objects in that bucket. For Cloudflare R2, use the endpoint `https://<account-id>.r2.cloudflarestorage.com`, region `auto`, and a bucket-scoped Object Read & Write token. The trusted AI backend uses its existing storage credentials to access the returned URLs. Set `TRANSFER_HOSTS` to a JSON array of the exact public HTTPS hostnames used for file imports. [R2 API tokens](https://developers.cloudflare.com/r2/api/tokens/)
 
 Run the three role commands in order: migrations once, then the API, then the worker. The worker role runs `sandbox-check` before starting the worker. When upgrading an existing stack, use the same role commands with `--build` and `--remove-orphans` if the previous API container still holds the port.
 
@@ -57,7 +57,7 @@ The worker keeps each conversation's container alive between runs so the next ru
 
 Run each role with its own Compose file: `docker-compose.migrate.yml` runs `alembic upgrade head` once before the API or workers start, `docker-compose.api.yml` runs the API, and `docker-compose.worker.yml` runs `sandbox-check` and the worker with the Docker socket and gVisor. Run migrations once before deploying the API or worker.
 
-Point every host at the same external PostgreSQL server via `DATABASE_URL` and the same S3 bucket via the `S3_*` settings. Workers register in the `workers` table and send heartbeats; they claim operations directly from PostgreSQL, so no load balancer is needed in front of workers. Put your gateway or reverse proxy in front of the API and point it at the API URL.
+Point every host at the same external PostgreSQL server via `DATABASE_URL` and configure the same S3 endpoint and bucket on the API and workers. Workers register in the `workers` table and send heartbeats; they claim operations directly from PostgreSQL, so no load balancer is needed in front of workers. Put your gateway or reverse proxy in front of the API and point it at the API URL.
 
 ## Reverse proxies
 
@@ -81,7 +81,7 @@ The submission request returns once the operation is recorded in PostgreSQL. Use
 
 ## Test your installation
 
-From the project root, run the unit tests with `python -m unittest discover -s tests -v`. Then export `NIVRITCORE_TEST_GATEWAY_TOKEN` with a configured gateway token and run the live fixture suite against the deployed API. An optional `NIVRITCORE_TEST_SECOND_GATEWAY_TOKEN` checks access with a different application's token.
+From the project root, run the unit tests with `python -m unittest discover -s tests -v`. Then export `NIVRITCORE_TEST_GATEWAY_TOKEN` with a configured gateway token and run the live fixture suite against the deployed API. Set `S3_ENDPOINT_URL` and `S3_REGION` to match the deployment, and configure storage credentials with read access using the SDK's standard `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables. An optional `NIVRITCORE_TEST_SECOND_GATEWAY_TOKEN` checks access with a different application's token.
 
 To include the PostgreSQL notification integration tests, set `NIVRITCORE_TEST_DATABASE_URL` to a disposable PostgreSQL database that has been migrated with `alembic upgrade head`. The CI workflow runs these tests against its own PostgreSQL service. The live suite uses 55-second status waits by default. Pass `--wait-seconds` to test a server with a lower maximum.
 
@@ -92,7 +92,7 @@ python3 tests/live.py --url https://nginx.example.com --long-run
 python3 tests/live.py --url https://tunnel.example.com --long-run
 ```
 
-`--capacity` assumes `TOTAL_WORKER_SLOTS=1` and `PER_WORKER_SLOTS=1`. Use `--long-run` to check that a 295-second operation can complete through the proxy. The live tests also close a submission connection before reading its response, then retry with the same key and check that the program ran once. To test transfers, set `NIVRITCORE_TEST_DOWNLOAD_URL` to a presigned URL for a file containing `uploaded\n`. Set `NIVRITCORE_TEST_UPLOAD_URL` to a presigned PUT URL and check that the destination contains `UPLOADED\n`.
+`--capacity` assumes `TOTAL_WORKER_SLOTS=1` and `PER_WORKER_SLOTS=1`. Use `--long-run` to check that a 295-second operation can complete through the proxy. The live tests also close a submission connection before reading its response, then retry with the same key and check that the program ran once. To test imports, set `NIVRITCORE_TEST_DOWNLOAD_URL` to a presigned URL for a file containing `uploaded\n`. The suite reads the imported and edited files directly from object storage.
 
 Use `--keep` to leave a conversation in the test bucket. Record its ID. Restart the API and worker, and then run `python3 tests/live.py --url <endpoint> --resume <conversation-id>`. Repeat after an abrupt service stop in a test deployment. Delete the conversation when finished. For expiry, set `last_used_at` on a disposable test conversation to a date past the retention cutoff, then verify that the API returns `410 conversation_expired` and the worker has deleted its prefix from the bucket.
 

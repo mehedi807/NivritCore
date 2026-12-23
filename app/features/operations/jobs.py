@@ -6,7 +6,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from app.core.config import WorkerSettings
 from app.features.operations import sandbox
 from app.features.operations.schemas import validate_path
-from app.features.operations.storage import Storage, changed_files, sha256_file, validate_manifest
+from app.features.operations.storage import Storage, changed_files, file_info, sha256_file, validate_manifest
 from app.features.operations.transfers import TransferError, transfer_file
 
 FILE_EDIT_LIMIT = 1_048_576
@@ -101,12 +101,8 @@ def process_file(
     original = before.get(path)
     local = root / "file"
     after = before.copy()
-    if kind in ("edit", "export", "remove") and original is None:
+    if kind in ("edit", "remove") and original is None:
         raise FileError("file_not_found", "File not found")
-    if kind == "export":
-        storage.restore(conversation_id, original, local)
-        transfer_file(settings, payload["url"], local, upload=True)
-        return before
     if kind == "remove":
         del after[path]
         return after
@@ -118,7 +114,7 @@ def process_file(
         storage.restore(conversation_id, original, local)
         edit_file(local, payload)
     elif kind == "import":
-        transfer_file(settings, payload["url"], local, upload=False)
+        transfer_file(settings, payload["url"], local)
     else:
         raise FileError("invalid_operation", "Unknown file operation")
     digest = sha256_file(local)
@@ -156,5 +152,8 @@ def execute(
     except (BotoCoreError, ClientError, OSError):
         result = {"reason": "storage_error", "message": "Object storage could not complete the file operation"}
     if kind != "purge":
-        result["files"] = changed_files(before, after)
+        result["files"] = changed_files(settings, conversation_id, before, after)
+    if kind in ("write", "edit", "import") and result["reason"] is None:
+        path = payload["path"]
+        result["file"] = file_info(settings, conversation_id, path, after[path]).model_dump()
     return result, after

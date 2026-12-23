@@ -8,9 +8,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
+
+import boto3
+from botocore.config import Config
 
 FIXTURES = Path(__file__).parent
 MAX_RUN_SECONDS = 300
@@ -19,12 +22,13 @@ MAX_SAVED_BYTES = 500_000_000
 
 
 class API:
-    def __init__(self, url: str, token: str, wait_seconds: int = 55):
+    def __init__(self, url: str, token: str, storage, wait_seconds: int = 55):
         self.url = url.rstrip("/")
         self.token = token
+        self.storage = storage
         self.wait_seconds = wait_seconds
 
-    def request(self, method, path, payload=None, *, key=None, expect=200, raw=False, timeout=20):
+    def request(self, method, path, payload=None, *, key=None, expect=200, timeout=20):
         headers = {"Authorization": f"Bearer {self.token}"}
         body = None
         if payload is not None:
@@ -37,8 +41,7 @@ class API:
             assert response.status in (expect if isinstance(expect, tuple) else (expect,)), (
                 method, path, response.status, response.read(1024).decode(errors="replace")
             )
-            content = response.read()
-            return content if raw else json.loads(content)
+            return json.loads(response.read())
 
     @staticmethod
     def open_response(request, timeout):
@@ -66,7 +69,22 @@ class API:
         return self.wait(conversation, self.submit(conversation, "run", {"language": language, "code": code}), reason)
 
     def read(self, conversation, path):
-        return self.request("GET", f"{conversation}/file?" + urlencode({"path": path}), raw=True)
+        return self.read_object(self.request("GET", f"{conversation}/file?" + urlencode({"path": path})))
+
+    def object_location(self, url):
+        prefix = self.storage.meta.endpoint_url.rstrip("/") + "/"
+        assert url.startswith(prefix)
+        bucket, _, key = url.removeprefix(prefix).partition("/")
+        assert bucket and key
+        return unquote(bucket), unquote(key)
+
+    def read_object(self, file):
+        bucket, key = self.object_location(file["url"])
+        body = self.storage.get_object(Bucket=bucket, Key=key)["Body"]
+        try:
+            return body.read()
+        finally:
+            body.close()
 
     def disconnect_after_submission(self, conversation, payload, key):
         parsed = urlsplit(self.url)
@@ -88,7 +106,9 @@ class API:
 def verify_files(api, conversation):
     created = api.run(conversation, (FIXTURES / "render_fixtures.py").read_text())
     expected = {"sample." + suffix for suffix in ("txt", "py", "pdf", "docx", "xlsx", "pptx", "png", "mp4")}
-    assert set(created["result"]["files"]["created"]) == expected
+    created_files = {file["path"]: file for file in created["result"]["files"]["created"]}
+    assert set(created_files) == expected
+    assert api.read_object(created_files["sample.png"]).startswith(b"\x89PNG")
     summary = json.loads(created["result"]["stdout"])
     print("Video workload:", json.dumps(summary, sort_keys=True))
     elapsed = (
@@ -115,17 +135,15 @@ def verify_files(api, conversation):
         f"Saved folder is {saved_bytes} bytes, over {MAX_SAVED_BYTES} bytes"
     )
     edited = api.run(conversation, (FIXTURES / "edit_fixtures.py").read_text())
-    assert set(edited["result"]["files"]["changed"]) == expected
+    edited_files = {file["path"]: file for file in edited["result"]["files"]["changed"]}
+    assert set(edited_files) == expected
     for name, signature in (
         ("sample.txt", b"Edited text"), ("sample.py", b"print(43)"), ("sample.pdf", b"%PDF"),
         ("sample.docx", b"PK"), ("sample.xlsx", b"PK"), ("sample.pptx", b"PK"),
         ("sample.png", b"\x89PNG"), ("sample.mp4", b"\x00\x00\x00"),
     ):
-        assert api.read(conversation, name).startswith(signature), name
-    image = api.request(
-        "GET", conversation + "/file?path=sample.png&view_image=true", raw=True
-    )
-    assert image.startswith(b"\x89PNG")
+        assert api.read_object(edited_files[name]).startswith(signature), name
+    return api.object_location(edited_files["sample.txt"]["url"])[0]
 
 
 def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
@@ -139,7 +157,7 @@ def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
     completed = api.wait(conversation, initial)
     retry = api.submit(conversation, "run", payload, key)
     assert retry["id"] == completed["id"] and retry["status"] == "succeeded"
-    assert api.read(conversation, "count.txt") == b"1"
+    assert api.read_object(completed["result"]["files"]["created"][0]) == b"1"
     api.request(
         "POST", conversation + "/runs", {"language": "python", "code": "print('different')"},
         key=key, expect=409,
@@ -186,17 +204,27 @@ print('x' * 1100000)
         api.run(conversation, "print('server still usable')")
 
 
-def verify_links(api, conversation, download, upload):
+def verify_links(api, conversation, download):
+    written = api.wait(conversation, api.submit(
+        conversation, "file", {"kind": "write", "path": "direct.txt", "text": "written"},
+    ))
+    assert api.read_object(written["result"]["file"]) == b"written"
+    edited = api.wait(conversation, api.submit(
+        conversation, "file",
+        {"kind": "edit", "path": "direct.txt", "old_text": "written", "new_text": "edited"},
+    ))
+    assert api.read_object(edited["result"]["file"]) == b"edited"
+    removed = api.wait(conversation, api.submit(
+        conversation, "file", {"kind": "remove", "path": "direct.txt"},
+    ))
+    assert removed["result"]["files"]["deleted"] == ["direct.txt"]
+    api.request("GET", conversation + "/file?path=direct.txt", expect=404)
     if download:
         operation = api.submit(conversation, "file", {"kind": "import", "path": "uploaded.txt", "url": download})
-        api.wait(conversation, operation)
-        assert api.read(conversation, "uploaded.txt") == b"uploaded\n"
-        api.run(conversation, "from pathlib import Path\np=Path('uploaded.txt')\np.write_text(p.read_text().upper())")
-        assert api.read(conversation, "uploaded.txt") == b"UPLOADED\n"
-    if upload:
-        path = "uploaded.txt" if download else "sample.txt"
-        operation = api.submit(conversation, "file", {"kind": "export", "path": path, "url": upload})
-        api.wait(conversation, operation)
+        imported = api.wait(conversation, operation)
+        assert api.read_object(imported["result"]["file"]) == b"uploaded\n"
+        edited = api.run(conversation, "from pathlib import Path\np=Path('uploaded.txt')\np.write_text(p.read_text().upper())")
+        assert api.read_object(edited["result"]["files"]["changed"][0]) == b"UPLOADED\n"
 
 
 def verify_startup(api, conversation):
@@ -247,7 +275,12 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.wait_seconds <= 110:
         parser.error("--wait-seconds must be between 0 and 110")
-    api = API(args.url, os.environ["NIVRITCORE_TEST_GATEWAY_TOKEN"], args.wait_seconds)
+    storage = boto3.client(
+        "s3", endpoint_url=os.environ["S3_ENDPOINT_URL"], region_name=os.environ.get("S3_REGION", "auto"),
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+                      request_checksum_calculation="when_required", response_checksum_validation="when_required"),
+    )
+    api = API(args.url, os.environ["NIVRITCORE_TEST_GATEWAY_TOKEN"], storage, args.wait_seconds)
     if args.resume:
         assert api.read("/api/v1/conversations/" + args.resume, "sample.txt") == b"Edited text\n"
         print("Saved files survived the restart")
@@ -257,23 +290,27 @@ def main():
     assert {"python", "node", "ffmpeg", "pango"} <= tools.keys()
     conversation = "/api/v1/conversations/" + api.request("POST", "/api/v1/conversations", expect=201)["id"]
     print(f"Conversation {conversation.rsplit('/', 1)[1]}", flush=True)
+    bucket = None
     try:
-        verify_files(api, conversation)
+        bucket = verify_files(api, conversation)
         verify_runs(api, conversation, long_run=args.long_run, capacity=args.capacity)
         verify_isolation(api, conversation, limits=args.limits)
-        verify_links(
-            api, conversation, os.environ.get("NIVRITCORE_TEST_DOWNLOAD_URL"),
-            os.environ.get("NIVRITCORE_TEST_UPLOAD_URL"),
-        )
+        verify_links(api, conversation, os.environ.get("NIVRITCORE_TEST_DOWNLOAD_URL"))
         if args.startup:
             verify_startup(api, conversation)
         if other_token := os.environ.get("NIVRITCORE_TEST_SECOND_GATEWAY_TOKEN"):
-            API(args.url, other_token).request("GET", conversation + "/files", expect=404)
+            API(args.url, other_token, storage).request("GET", conversation + "/files", expect=404)
     finally:
         if not args.keep:
             api.wait(conversation, api.request("DELETE", conversation, expect=(200, 202)))
             error = api.request("GET", conversation, expect=410)
             assert error["error"]["code"] == "conversation_deleted"
+            if bucket is not None:
+                objects = storage.list_objects_v2(
+                    Bucket=bucket,
+                    Prefix=f"conversations/{conversation.rsplit('/', 1)[1]}/",
+                )
+                assert not objects.get("Contents")
     print("Live checks passed")
 
 

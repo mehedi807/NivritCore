@@ -1,6 +1,5 @@
 from app.features.operations.schemas import (
     FileEdit,
-    FileExport,
     FileImport,
     FileRemove,
     FileWrite,
@@ -26,7 +25,7 @@ TOOLS = [
     ),
     tool(
         "list_files",
-        "List file paths, byte counts, and SHA-256 digests for this conversation.",
+        "List file paths, byte counts, SHA-256 digests, and storage URLs for this conversation.",
         {"type": "object", "properties": {}},
     ),
     tool("read_file", "Retrieve the contents of a file by its relative path.", path_parameters),
@@ -37,7 +36,6 @@ for name, description, model in (
     ("edit_file", "Replace an exact text match in a UTF-8 file. The match must be unique.", FileEdit),
     ("remove_file", "Delete a file by its relative path.", FileRemove),
     ("import_file", "Download a file over HTTPS and store it at the given path.", FileImport),
-    ("export_file", "Upload the file at the given path using HTTPS PUT.", FileExport),
 ):
     schema = model.model_json_schema()
     del schema["properties"]["kind"]
