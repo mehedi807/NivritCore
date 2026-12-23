@@ -1,8 +1,9 @@
 FROM node:26-trixie-slim AS node-runtime
 
 RUN npm install --prefix /opt/nivritcore-node --omit=dev --include=optional --no-audit --no-fund \
-        docx@9.19.0 pptxgenjs@4.0.1 jszip@3.10.2 react-icons@5.7.0 \
-        react@19.3.1 react-dom@19.3.1 sharp@0.35.6
+        docx@9.19.0 pdf-lib@1.17.1 pdfjs-dist@6.5.438 pptxgenjs@4.0.1 \
+        jszip@3.10.2 react-icons@5.7.0 react@19.3.1 react-dom@19.3.1 \
+        sharp@0.35.6
 
 FROM python:3.14-slim-trixie
 
