@@ -1,5 +1,8 @@
 FROM node:26-trixie-slim AS node-runtime
 
+RUN npm install --prefix /opt/nivritcore-node --omit=dev --include=optional --no-audit --no-fund \
+        pptxgenjs@4.0.1 jszip@3.10.2 react-icons@5.7.0 react@19.3.1 react-dom@19.3.1 sharp@0.35.6
+
 FROM python:3.14-slim-trixie
 
 RUN apt-get update \
@@ -7,9 +10,11 @@ RUN apt-get update \
         bash chromium ffmpeg fontconfig fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji \
         fonts-noto-cjk fonts-liberation graphviz imagemagick libatomic1 librsvg2-bin \
         libreoffice-calc libreoffice-impress libreoffice-writer pango1.0-tools poppler-utils \
+        qpdf tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-runtime /usr/local/LICENSE /usr/share/doc/nodejs/LICENSE
+COPY --from=node-runtime /opt/nivritcore-node/node_modules /node_modules
 COPY sandbox/requirements.txt /opt/nivritcore/requirements.txt
 RUN python -m pip install --no-cache-dir -r /opt/nivritcore/requirements.txt \
     && python -m pip check
