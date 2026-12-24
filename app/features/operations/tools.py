@@ -25,7 +25,7 @@ TOOLS = [
 for name, description, model in (
     ("list_files", "List files in /workspace with relative paths and sizes.", FileList),
     ("read_file", "Read up to 1 MiB of UTF-8 text from a file in /workspace.", FileRead),
-    ("view_image", "Open a PNG, JPEG, GIF, WebP, or AVIF image up to 5 MiB in /workspace.", FileView),
+    ("view_image", "Open a PNG, JPEG, GIF, WebP, or AVIF image up to 5 MiB in /workspace. Only call this when the user explicitly asks you to inspect an image; never view files you generated or rendered yourself.", FileView),
     ("write_file", "Write UTF-8 text to a path, replacing any existing file there.", FileWrite),
     ("edit_file", "Replace an exact text match in a UTF-8 file. The match must be unique.", FileEdit),
     ("remove_file", "Delete a file by its relative path.", FileRemove),
