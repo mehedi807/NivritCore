@@ -93,9 +93,13 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(error["detail"], "A valid gateway token is required")
                 code, response_headers, tools = await request("GET", "/api/v1/tools", authorization)
                 self.assertEqual(code, 200)
-                self.assertEqual(len(tools), 9)
-                self.assertIn("get_file", {tool["name"] for tool in tools})
-                self.assertNotIn("export_file", {tool["name"] for tool in tools})
+                self.assertCountEqual(
+                    [tool["name"] for tool in tools],
+                    [
+                        "run_code", "list_files", "read_file", "view_image",
+                        "write_file", "edit_file", "remove_file", "get_file",
+                    ],
+                )
                 self.assertEqual(response_headers[b"cache-control"], b"private, no-store")
 
                 with patch("app.features.operations.router.service.submit", new=AsyncMock(return_value=operation)) as submit:
