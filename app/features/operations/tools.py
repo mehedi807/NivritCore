@@ -1,7 +1,6 @@
 from app.features.operations.schemas import (
     FileEdit,
     FileGet,
-    FileImport,
     FileList,
     FileRead,
     FileRemove,
@@ -29,7 +28,6 @@ for name, description, model in (
     ("write_file", "Write UTF-8 text to a path, replacing any existing file there.", FileWrite),
     ("edit_file", "Replace an exact text match in a UTF-8 file. The match must be unique.", FileEdit),
     ("remove_file", "Delete a file by its relative path.", FileRemove),
-    ("import_file", "Download a file over HTTPS and store it at the given path.", FileImport),
     ("get_file", "Deliver a file from /workspace to the user. Call this only for files intended for the user.", FileGet),
 ):
     schema = model.model_json_schema()
