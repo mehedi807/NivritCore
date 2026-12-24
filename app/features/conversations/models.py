@@ -22,5 +22,6 @@ class Conversation(Base):
     )
     state: Mapped[str] = mapped_column(String(16), server_default="active")
     files: Mapped[dict] = mapped_column(JSONB, server_default="{}")
+    imported_skill_ids: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     storage_dirty: Mapped[bool] = mapped_column(server_default=false())
     cleaning_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

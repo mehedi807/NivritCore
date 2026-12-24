@@ -1,4 +1,6 @@
 import base64
+import shutil
+from collections.abc import Collection
 from pathlib import Path
 from uuid import UUID
 
@@ -53,8 +55,8 @@ def snapshot_path(container: sandbox.Sandbox, snapshot_id: UUID | None) -> Path:
 
 
 def change_workspace(
-    settings: WorkerSettings, container: sandbox.Sandbox, operation_id: UUID,
-    kind: str, payload: dict, before: dict,
+    settings: WorkerSettings, storage: Storage, container: sandbox.Sandbox, operation_id: UUID,
+    kind: str, payload: dict, before: dict, imported_skill_ids: Collection[str],
 ) -> tuple[dict, dict]:
     spec = {
         "kind": kind,
@@ -65,14 +67,28 @@ def change_workspace(
         "max_saved_files": settings.max_saved_files,
         "max_output_bytes": settings.max_output_bytes,
     }
+    skill_prefix = spec.pop("skill_prefix", None)
     staged = container.input / f"import-{operation_id}"
+    staged_skill = container.input / f"skill-{operation_id}"
     try:
         if kind == "import":
             transfer_file(settings, spec.pop("url"), staged)
+        if skill_prefix is not None:
+            skill_id = skill_prefix.split("/")[1]
+            if skill_id not in imported_skill_ids:
+                try:
+                    storage.stage_skill(settings, skill_prefix, staged_skill, before)
+                except (BotoCoreError, ClientError, OSError) as exc:
+                    raise FileError("skill_import_error", "Could not download the skill from R2") from exc
+                except ValueError as exc:
+                    raise FileError("skill_import_error", str(exc)) from exc
+                spec["staged_skill_id"] = skill_id
         result = sandbox.submit(container, operation_id, spec, settings.max_run_seconds + 25)
     finally:
         if kind == "import":
             staged.unlink(missing_ok=True)
+        if staged_skill.is_dir():
+            shutil.rmtree(staged_skill)
     if result["reason"] not in (None, "code_error"):
         return result, before
     return result, collect(snapshot_path(container, operation_id), settings)
@@ -117,6 +133,7 @@ def execute(
     settings: WorkerSettings, storage: Storage, conversation_id: UUID, operation_id: UUID,
     kind: str, payload: dict, before: dict, worker_id: UUID | None = None,
     snapshot_id: UUID | None = None, uploaded_digests: set[str] | None = None,
+    imported_skill_ids: Collection[str] = (),
 ) -> tuple[dict, dict]:
     result = {"reason": None}
     after = before
@@ -133,7 +150,9 @@ def execute(
         else:
             container = sandbox.ensure(worker_id, conversation_id, settings, prepare, snapshot_id)
         if kind in MUTATING:
-            result, after = change_workspace(settings, container, operation_id, kind, payload, before)
+            result, after = change_workspace(
+                settings, storage, container, operation_id, kind, payload, before, imported_skill_ids
+            )
         else:
             result = read_workspace(
                 settings, storage, conversation_id, kind, payload, before,

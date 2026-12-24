@@ -83,9 +83,9 @@ def own_and_mode(path: Path, mode: int) -> None:
         os.chown(path, UID, UID)
 
 
-def normalize() -> None:
-    own_and_mode(WORKSPACE, 0o750)
-    for folder, directories, files in os.walk(WORKSPACE, topdown=False):
+def normalize(root: Path) -> None:
+    own_and_mode(root, 0o750)
+    for folder, directories, files in os.walk(root, topdown=False):
         path = Path(folder)
         for name in files:
             item = path / name
@@ -112,7 +112,7 @@ def restore(source: Path) -> None:
     clear_workspace()
     if source.is_dir():
         shutil.copytree(source, WORKSPACE, dirs_exist_ok=True)
-    normalize()
+    normalize(WORKSPACE)
 
 
 def capture(pipe, limit: int, result: dict, key: str) -> None:
@@ -428,8 +428,9 @@ def change_file(spec: dict) -> dict:
 
 def process_job(path: Path, spec: dict, baseline: str | None) -> str | None:
     operation_id = str(spec["operation_id"])
+    skill_id = spec.get("staged_skill_id")
     if spec.get("kind", "run") == "run":
-        result = execute(spec, spec["code"].encode("utf-8"))
+        result = run_job(spec, operation_id, skill_id)
     else:
         result = change_file(spec)
     destination = OUTPUT / f"files-{operation_id}"
@@ -445,10 +446,12 @@ def process_job(path: Path, spec: dict, baseline: str | None) -> str | None:
             remove_path(destination)
             result["reason"] = "size_limit"
     if result["reason"] in (None, "code_error"):
-        normalize()
+        normalize(WORKSPACE)
         if baseline is not None and baseline != operation_id:
             remove_path(OUTPUT / f"files-{baseline}")
         baseline = operation_id
+        if skill_id is not None:
+            result["imported_skill_id"] = skill_id
     else:
         restore_baseline(baseline)
     write_outcome(operation_id, result)
@@ -459,6 +462,22 @@ def process_job(path: Path, spec: dict, baseline: str | None) -> str | None:
     kill_children()
     reap_children()
     return baseline
+
+
+def run_job(spec: dict, operation_id: str, skill_id: str | None) -> dict:
+    if skill_id is not None:
+        root = WORKSPACE / ".skills"
+        try:
+            if root.is_symlink():
+                raise OSError("The skills directory is a symbolic link")
+            root.mkdir(exist_ok=True)
+            own_and_mode(root, 0o750)
+            target = root / skill_id
+            shutil.copytree(INPUT / f"skill-{operation_id}", target)
+            normalize(target)
+        except OSError:
+            return {"reason": "skill_import_error", "message": "Could not install the skill in the workspace"}
+    return execute(spec, spec["code"].encode("utf-8"))
 
 
 def pending_jobs() -> list[Path]:

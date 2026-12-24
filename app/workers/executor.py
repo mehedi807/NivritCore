@@ -23,6 +23,7 @@ async def finish(
     sessions: async_sessionmaker, operation: Operation, result: dict, files: dict,
     worker_id: UUID | None = None,
 ) -> None:
+    imported_skill_id = result.pop("imported_skill_id", None)
     owner = worker_id if worker_id is not None else operation.worker_id
     async with sessions.begin() as session:
         await lock_queue(session)
@@ -48,6 +49,7 @@ async def finish(
         conversation.last_used_at = now
         if operation.kind == "purge" and not retry_purge:
             conversation.files = {}
+            conversation.imported_skill_ids = []
             conversation.storage_dirty = False
             if workspace is not None:
                 await session.delete(workspace)
@@ -58,6 +60,8 @@ async def finish(
             if operation.kind in jobs.MUTATING and result["reason"] in (None, "code_error"):
                 workspace.files = files
                 workspace.snapshot_id = operation.id
+                if imported_skill_id is not None:
+                    workspace.imported_skill_ids = sorted({*workspace.imported_skill_ids, imported_skill_id})
             if operation.kind == "get" and result["reason"] is None:
                 digest = result["file"]["sha256"]
                 if digest not in workspace.uploaded_digests:
@@ -79,6 +83,7 @@ def process_job(
         operation.kind, operation.payload, workspace.files if workspace is not None else {},
         operation.worker_id, workspace.snapshot_id if workspace is not None else None,
         set(workspace.uploaded_digests) if workspace is not None else set(),
+        workspace.imported_skill_ids if workspace is not None else (),
     )
 
 

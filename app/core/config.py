@@ -56,6 +56,7 @@ class WorkerSettings(ServiceSettings):
     s3_region: str = "auto"
     s3_access_key_id: SecretStr
     s3_secret_access_key: SecretStr
+    skills_bucket: str | None = None
     work_root: Path = Path("/var/lib/nivritcore")
     sandbox_image: str = "nivritcore-sandbox:local"
     sandbox_memory_bytes: int = Field(default=1_073_741_824, ge=134_217_728)

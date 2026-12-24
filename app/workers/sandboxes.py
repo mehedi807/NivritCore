@@ -40,7 +40,7 @@ async def stop_row(
             if conversation is None:
                 return
             active = conversation.state == "active"
-            changed = row.files != conversation.files
+            changed = row.files != conversation.files or row.imported_skill_ids != conversation.imported_skill_ids
             dirty = conversation.storage_dirty
         if active:
             if changed:
@@ -55,6 +55,7 @@ async def stop_row(
                     if owned is None or owned.worker_id != worker_id or owned.state != "dying":
                         return
                     conversation.files = row.files
+                    conversation.imported_skill_ids = row.imported_skill_ids
                 dirty = True
             if dirty:
                 try:

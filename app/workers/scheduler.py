@@ -93,6 +93,7 @@ async def claim(
                 worker_id=worker_id,
                 container_name=sandbox.container_name(operation.conversation_id),
                 files=conversation.files,
+                imported_skill_ids=conversation.imported_skill_ids,
                 uploaded_digests=sorted({info["sha256"] for info in conversation.files.values()}),
             )
             session.add(workspace)

@@ -57,6 +57,7 @@ class Sandbox(Base):
     container_name: Mapped[str] = mapped_column(String(255))
     state: Mapped[str] = mapped_column(String(16), default="idle")
     files: Mapped[dict] = mapped_column(JSONB, server_default="{}")
+    imported_skill_ids: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     snapshot_id: Mapped[UUID | None] = mapped_column(Uuid())
     uploaded_digests: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     last_used_at: Mapped[datetime] = mapped_column(

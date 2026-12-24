@@ -35,7 +35,7 @@ async def run_code(
     application_id: ApplicationID, session: DatabaseSession, settings: AppSettings,
 ) -> OperationResponse:
     operation = await service.submit(
-        session, settings, application_id, conversation_id, request_key, "run", payload.model_dump()
+        session, settings, application_id, conversation_id, request_key, "run", payload.model_dump(exclude_none=True)
     )
     return operation_response(response, operation)
 

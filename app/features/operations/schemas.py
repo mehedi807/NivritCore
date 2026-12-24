@@ -19,6 +19,7 @@ def validate_path(value: str) -> str:
 
 
 FilePath = Annotated[str, AfterValidator(validate_path)]
+UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
 class Input(BaseModel):
@@ -26,16 +27,18 @@ class Input(BaseModel):
 
     @field_validator("*")
     @classmethod
-    def valid_text(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Requests may not contain NUL characters")
-        value.encode("utf-8")
+    def valid_text(cls, value: str | None) -> str | None:
+        if value is not None:
+            if "\x00" in value:
+                raise ValueError("Requests may not contain NUL characters")
+            value.encode("utf-8")
         return value
 
 
 class RunRequest(Input):
     language: Literal["python", "node", "shell"]
     code: str = Field(min_length=1, max_length=262_144)
+    skill_prefix: str | None = Field(default=None, pattern=rf"^skills/{UUID_PATTERN}/{UUID_PATTERN}/$")
 
 
 class FileWrite(Input):
