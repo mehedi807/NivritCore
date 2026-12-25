@@ -56,7 +56,8 @@ Poll the operation URL returned in `Location`. Once the run succeeds, submit a f
 ## CI and releases
 
 - Unit tests run on pull requests and pushes to `main`.
-- Pushing a `v*` tag builds and publishes `ghcr.io/<owner>/nivritcore-{api,worker,sandbox}:<tag>` and `:latest` for `linux/amd64` and `linux/arm64`.
+- Pushing a `v*` tag builds and publishes `ghcr.io/<owner>/nivritcore-{api,worker,sandbox}:<tag>` and `:latest` for `linux/amd64` by default.
+- To include `linux/arm64` on future releases, set the repository variable `BUILD_ARM64` to `true` under Settings → Secrets and variables → Actions → Variables before pushing the tag.
 - After the first release, make each package public once under Settings → Packages → package → Change visibility. Private packages require a `read:packages` token to pull.
 - Live and sandbox smoke tests are not run in CI because they need gVisor, PostgreSQL, and the full stack.
 

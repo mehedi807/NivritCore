@@ -24,11 +24,14 @@ jobs:
 
   build:
     needs: test
+    env:
+      PLATFORMS: ${{ vars.BUILD_ARM64 == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - uses: docker/setup-qemu-action@v4
+        if: vars.BUILD_ARM64 == 'true'
 
       - uses: docker/setup-buildx-action@v4
 
@@ -47,7 +50,7 @@ jobs:
           context: .
           file: Dockerfile
           target: runtime
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ env.PLATFORMS }}
           push: true
           tags: |
             ghcr.io/${{ env.OWNER }}/nivritcore-api:${{ github.ref_name }}
@@ -61,7 +64,7 @@ jobs:
           context: .
           file: Dockerfile
           target: worker
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ env.PLATFORMS }}
           push: true
           tags: |
             ghcr.io/${{ env.OWNER }}/nivritcore-worker:${{ github.ref_name }}
@@ -69,14 +72,12 @@ jobs:
           cache-from: type=gha,scope=worker
           cache-to: type=gha,mode=max,scope=worker
 
-      # The sandbox arm64 build is slow under QEMU. The GHA cache keeps
-      # subsequent tag builds fast, and this workflow only runs on tags.
       - name: Build and push sandbox image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: sandbox/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ env.PLATFORMS }}
           push: true
           tags: |
             ghcr.io/${{ env.OWNER }}/nivritcore-sandbox:${{ github.ref_name }}
