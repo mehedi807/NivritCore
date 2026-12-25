@@ -71,16 +71,3 @@ jobs:
             ghcr.io/${{ env.OWNER }}/nivritcore-worker:latest
           cache-from: type=gha,scope=worker
           cache-to: type=gha,mode=max,scope=worker
-
-      - name: Build and push sandbox image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: sandbox/Dockerfile
-          platforms: ${{ env.PLATFORMS }}
-          push: true
-          tags: |
-            ghcr.io/${{ env.OWNER }}/nivritcore-sandbox:${{ github.ref_name }}
-            ghcr.io/${{ env.OWNER }}/nivritcore-sandbox:latest
-          cache-from: type=gha,scope=sandbox
-          cache-to: type=gha,mode=max,scope=sandbox

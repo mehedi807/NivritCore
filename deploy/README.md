@@ -55,7 +55,7 @@ The worker keeps each conversation's container alive between operations and rese
 
 ## Multi-VPS deployment
 
-Run each role with its own Compose file: `docker-compose.migrate.yml` runs `alembic upgrade head` once before the API or workers start, `docker-compose.api.yml` runs the API, and `docker-compose.worker.yml` runs `sandbox-check` and the worker with the Docker socket and gVisor. Run migrations once before deploying the API or worker. For the upgrade to local workspaces, drain operations and stop the old workers before starting the new API and workers. Deploy the API, worker and sandbox images from the same release, and adapt the client tool integration to the new file operation contracts.
+Run each role with its own Compose file: `docker-compose.migrate.yml` runs `alembic upgrade head` once before the API or workers start, `docker-compose.api.yml` runs the API, and `docker-compose.worker.yml` runs `sandbox-check` and the worker with the Docker socket and gVisor. Run migrations once before deploying the API or worker. For the upgrade to local workspaces, drain operations and stop the old workers before starting the new API and workers. Deploy the API and worker from the same release, set `NIVRITCORE_SANDBOX_IMAGE` to a compatible independently published sandbox image, and adapt the client tool integration to the new file operation contracts.
 
 Point every host at the same external PostgreSQL server via `DATABASE_URL` and configure the same S3 endpoint and bucket on the API and workers. Workers register in the `workers` table and send heartbeats; they claim operations directly from PostgreSQL, so no load balancer is needed in front of workers. Put your gateway or reverse proxy in front of the API and point it at the API URL.
 
