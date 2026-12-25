@@ -68,21 +68,23 @@ def change_workspace(
         "max_output_bytes": settings.max_output_bytes,
     }
     skill_prefix = spec.pop("skill_prefix", None)
+    skill_name = spec.pop("skill_name", None)
     staged = container.input / f"import-{operation_id}"
     staged_skill = container.input / f"skill-{operation_id}"
     try:
         if kind == "import":
             transfer_file(settings, spec.pop("url"), staged)
         if skill_prefix is not None:
-            skill_id = skill_prefix.split("/")[1]
+            skill_id = f"{skill_name}:{skill_prefix}"
             if skill_id not in imported_skill_ids:
                 try:
-                    storage.stage_skill(settings, skill_prefix, staged_skill, before)
+                    storage.stage_skill(settings, skill_prefix, skill_name, staged_skill, before)
                 except (BotoCoreError, ClientError, OSError) as exc:
                     raise FileError("skill_import_error", "Could not download the skill from R2") from exc
                 except ValueError as exc:
                     raise FileError("skill_import_error", str(exc)) from exc
                 spec["staged_skill_id"] = skill_id
+                spec["staged_skill_name"] = skill_name
         result = sandbox.submit(container, operation_id, spec, settings.max_run_seconds + 25)
     finally:
         if kind == "import":

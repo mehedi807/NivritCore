@@ -155,6 +155,28 @@ class OperationTests(unittest.TestCase):
         self.assertNotIn("file", result)
         self.assertEqual(self.job("read", {"path": "file.txt"})[0]["text"], "aaa")
 
+    def test_skill_is_staged_under_name_and_cached_by_name_and_prefix(self):
+        prefix = f"skills/{uuid4()}/{uuid4()}/"
+        def stage(settings, requested_prefix, name, target, before):
+            self.assertEqual((requested_prefix, name), (prefix, "pdf"))
+            (target / "scripts").mkdir(parents=True)
+            (target / "SKILL.md").write_text("skill")
+            (target / "scripts" / "extract.py").write_text("data")
+
+        payload = {"language": "python", "code": "pass", "skill_name": "pdf", "skill_prefix": prefix}
+        with patch.object(self.storage, "stage_skill", side_effect=stage, create=True) as download:
+            result, files = self.job("run", payload)
+            self.assertIsNone(result["reason"], result)
+            self.assertIn(".skills/pdf/scripts/extract.py", files)
+            identity = result["imported_skill_id"]
+            self.assertEqual(identity, f"pdf:{prefix}")
+            result, _ = jobs.execute(
+                self.settings, self.storage, self.conversation_id, uuid4(), "run", payload, files,
+                snapshot_id=self.snapshot_id, imported_skill_ids=[identity],
+            )
+            self.assertIsNone(result["reason"], result)
+            download.assert_called_once()
+
     def test_import_is_local(self):
         def download(settings, url, path):
             path.write_bytes(b"imported")
@@ -315,6 +337,25 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StorageTests(unittest.TestCase):
+    def test_skill_download_uses_prefix_and_checks_named_workspace_paths(self):
+        storage = Storage(settings(skills_bucket="skills"))
+        prefix = f"skills/{uuid4()}/{uuid4()}/"
+        data = b"skill"
+        with Stubber(storage.client) as adapter, tempfile.TemporaryDirectory() as root:
+            listing = {"Contents": [{"Key": prefix + "SKILL.md", "Size": len(data)}]}
+            params = {"Bucket": "skills", "Prefix": prefix}
+            adapter.add_response("list_objects_v2", listing, params)
+            adapter.add_response("get_object", {"Body": StreamingBody(io.BytesIO(data), len(data))},
+                                 {"Bucket": "skills", "Key": prefix + "SKILL.md"})
+            storage.stage_skill(settings(), prefix, "pdf", Path(root) / "staged", {})
+            self.assertEqual((Path(root) / "staged" / "SKILL.md").read_bytes(), data)
+            adapter.add_response("list_objects_v2", listing, params)
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                storage.stage_skill(settings(), prefix, "pdf", Path(root) / "other", {
+                    ".skills/pdf/SKILL.md": {"size": len(data)},
+                })
+            adapter.assert_no_pending_responses()
+
     def test_s3_upload_restore_and_purge_share_tenant_prefix(self):
         storage = Storage(settings(s3_endpoint_url="https://example.r2.cloudflarestorage.com"))
         conversation = uuid4()

@@ -430,7 +430,7 @@ def process_job(path: Path, spec: dict, baseline: str | None) -> str | None:
     operation_id = str(spec["operation_id"])
     skill_id = spec.get("staged_skill_id")
     if spec.get("kind", "run") == "run":
-        result = run_job(spec, operation_id, skill_id)
+        result = run_job(spec, operation_id, spec.get("staged_skill_name"))
     else:
         result = change_file(spec)
     destination = OUTPUT / f"files-{operation_id}"
@@ -464,15 +464,15 @@ def process_job(path: Path, spec: dict, baseline: str | None) -> str | None:
     return baseline
 
 
-def run_job(spec: dict, operation_id: str, skill_id: str | None) -> dict:
-    if skill_id is not None:
+def run_job(spec: dict, operation_id: str, skill_name: str | None) -> dict:
+    if skill_name is not None:
         root = WORKSPACE / ".skills"
         try:
             if root.is_symlink():
                 raise OSError("The skills directory is a symbolic link")
             root.mkdir(exist_ok=True)
             own_and_mode(root, 0o750)
-            target = root / skill_id
+            target = root / skill_name
             shutil.copytree(INPUT / f"skill-{operation_id}", target)
             normalize(target)
         except OSError:

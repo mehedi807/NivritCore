@@ -120,11 +120,11 @@ class Storage:
             raise OSError("Saved object does not match its manifest")
 
     def stage_skill(
-        self, settings: WorkerSettings, prefix: str, target: Path, before: dict
+        self, settings: WorkerSettings, prefix: str, skill_name: str, target: Path, before: dict
     ) -> None:
         if self.skills_bucket is None:
             raise OSError("Skill storage is not configured")
-        skill_dir = f".skills/{prefix.split('/')[1]}"
+        skill_dir = f".skills/{skill_name}"
         deadline = monotonic() + settings.transfer_timeout_seconds
         files = {}
         manifest = dict(before)

@@ -2,7 +2,7 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def validate_path(value: str) -> str:
@@ -38,7 +38,23 @@ class Input(BaseModel):
 class RunRequest(Input):
     language: Literal["python", "node", "shell"]
     code: str = Field(min_length=1, max_length=262_144)
+    skill_name: str | None = Field(default=None, description="Single directory name for the skill")
     skill_prefix: str | None = Field(default=None, pattern=rf"^skills/{UUID_PATTERN}/{UUID_PATTERN}/$")
+
+    @field_validator("skill_name")
+    @classmethod
+    def valid_skill_name(cls, value: str | None) -> str | None:
+        if value is not None:
+            validate_path(value)
+            if "/" in value:
+                raise ValueError("Skill name must be a single path component")
+        return value
+
+    @model_validator(mode="after")
+    def skill_fields_together(self):
+        if (self.skill_name is None) != (self.skill_prefix is None):
+            raise ValueError("skill_name and skill_prefix must be supplied together")
+        return self
 
 
 class FileWrite(Input):

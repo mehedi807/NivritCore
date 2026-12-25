@@ -120,12 +120,26 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(code, 413)
                     submit.assert_awaited_once()
+                    prefix = f"skills/{uuid4()}/{uuid4()}/"
+                    for fields in ({"skill_name": "pdf"}, {"skill_prefix": prefix},
+                                   {"skill_name": "../pdf", "skill_prefix": prefix},
+                                   {"skill_name": "pdf/sub", "skill_prefix": prefix}):
+                        code, _, _ = await request("POST", route, headers, {"language": "python", "code": "pass", **fields})
+                        self.assertEqual(code, 422)
+                    submit.assert_awaited_once()
+                    code, _, _ = await request("POST", route, headers, {
+                        "language": "python", "code": "pass", "skill_name": "pdf", "skill_prefix": prefix,
+                    })
+                    self.assertEqual(code, 202)
+                    self.assertEqual(submit.call_args.args[6]["skill_name"], "pdf")
+                    self.assertEqual(submit.call_args.args[6]["skill_prefix"], prefix)
+                    submit.reset_mock()
                     code, _, _ = await request(
                         "POST", f"/api/v1/conversations/{conversation}/file-operations",
                         headers, {"kind": "export", "path": "hello.txt", "url": "https://example.org"},
                     )
                     self.assertEqual(code, 422)
-                    submit.assert_awaited_once()
+                    submit.assert_not_awaited()
                     for kind in ("get", "read", "view", "list"):
                         payload = {"kind": kind}
                         if kind != "list":

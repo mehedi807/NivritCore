@@ -62,7 +62,7 @@ Object references remain usable while the object exists. An edit or removal can 
 | `POST /api/v1/conversations` | Create a conversation |
 | `GET /api/v1/conversations/{id}` | Read conversation metadata |
 | `DELETE /api/v1/conversations/{id}` | Revoke access and queue deletion from object storage |
-| `POST /api/v1/conversations/{id}/runs` | Submit `language` (`python`, `node`, or `shell`) and `code` |
+| `POST /api/v1/conversations/{id}/runs` | Submit `language` (`python`, `node`, or `shell`) and `code`, optionally with `skill_name` and `skill_prefix` |
 | `POST /api/v1/conversations/{id}/file-operations` | Submit a file operation |
 | `GET /api/v1/conversations/{id}/operations/{op}` | Get the status and result of an operation, optionally waiting for completion |
 | `GET /api/v1/conversations/{id}/files` | List current file metadata |
@@ -73,6 +73,16 @@ Object references remain usable while the object exists. An edit or removal can 
 Requests for a missing conversation or one owned by another application return `404`. The owning application receives `410 conversation_expired` or `410 conversation_deleted` when applicable.
 
 `GET /api/v1/runtime` returns a JSON object mapping each tool name to its version string across live workers. Its keys are the union of the tools reported by live workers. When versions differ across workers, each tool's value is the minimum version. It returns `503 worker_unavailable` when no live worker is registered.
+
+### Skills
+
+To run with a skill, supply `skill_name` and `skill_prefix` together. The name must be a single valid path component; the prefix must have the format `skills/<skill_uuid>/<version_uuid>/`. NivritCore downloads the bundle from the configured skills bucket using the prefix and stages it at `/workspace/.skills/<skill_name>/`. The bundle must contain `SKILL.md`. Omit both fields when no skill is needed.
+
+```json
+{"language":"python","code":"...","skill_name":"pdf","skill_prefix":"skills/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002/"}
+```
+
+The calling backend is responsible for resolving names and authorizing access. Skill files count toward workspace limits and an existing conflicting path causes the import to fail.
 
 ### Submission and retries
 
