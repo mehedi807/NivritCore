@@ -133,7 +133,9 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(self.storage.objects, {})
         exported, _ = self.job("get", {"path": "docs/file.txt"})
         digest = result["file"]["sha256"]
-        self.assertEqual(exported["file"]["url"], f"https://example.r2.cloudflarestorage.com/testing/conversations/{self.conversation_id}/{digest}")
+        self.assertEqual(exported["file"], {
+            **result["file"], "bucket": "testing", "key": f"conversations/{self.conversation_id}/{digest}",
+        })
         self.assertEqual(self.storage.objects[self.conversation_id, digest], b"hi\n")
         with patch.object(self.storage, "put", wraps=self.storage.put) as put:
             self.job("get", {"path": "docs/file.txt"})
@@ -364,7 +366,7 @@ class StorageTests(unittest.TestCase):
         prefix = f"conversations/{conversation}/"
         key = prefix + digest
         reference = file_info(settings(), conversation, "test.txt", {"size": len(data), "sha256": digest})
-        self.assertEqual(reference.url, f"https://example.r2.cloudflarestorage.com/testing/{key}")
+        self.assertEqual((reference.bucket, reference.key), ("testing", key))
         with Stubber(storage.client) as adapter, tempfile.TemporaryDirectory() as root:
             source = Path(root) / "source"
             destination = Path(root) / "restored"

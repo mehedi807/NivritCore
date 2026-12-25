@@ -46,11 +46,12 @@ Poll the returned operation URL. The successful `get_file` result contains `resu
   "path": "hello.txt",
   "size": 24,
   "sha256": "<sha256>",
-  "url": "https://<account-id>.r2.cloudflarestorage.com/nivritcore/conversations/<conversation-id>/<sha256>"
+  "bucket": "nivritcore",
+  "key": "conversations/<conversation-id>/<sha256>"
 }
 ```
 
-The returned URL contains the storage endpoint, bucket, and object key. Your trusted AI backend can use its existing storage credentials to authenticate a GET request to this URL. When using an S3 SDK, extract the bucket and key from the URL and call `GetObject` using the existing storage client. The URL has no embedded signature or expiry. No additional NivritCore request or backend-specific bucket setting is needed after operation completion.
+Use the trusted backend’s existing S3 client and credentials to call `GetObject` with `result.file.bucket` and `result.file.key`.
 
 Object references remain usable while the object exists. An edit or removal can cause the previous object to be pruned when the workspace is next checkpointed. Direct storage reads do not extend conversation retention.
 
@@ -114,7 +115,7 @@ Active responses include `Retry-After: 1`. Gateways can request `GET …/operati
 | `view` | `path` (image up to 5 MiB) |
 | `get` | `path` (deliver a file to the user) |
 
-Successful write, edit, and import operations return `result.file` with path, size and SHA-256, including when its content is unchanged. List returns `result.files` as an array of metadata. Read returns `result.text` and view returns `result.content` encoded as Base64, with `result.encoding` set to `base64`. Only `get` returns a storage URL in `result.file`. The worker checkpoints files before normal idle shutdown or eviction and restores the checkpoint when a conversation opens a new sandbox. The worker accepts import URLs for hosts listed in `TRANSFER_HOSTS`. [Transfer configuration](../deploy/README.md#configuration)
+Successful write, edit, and import operations return `result.file` with path, size and SHA-256, including when its content is unchanged. List returns `result.files` as an array of metadata. Read returns `result.text` and view returns `result.content` encoded as Base64, with `result.encoding` set to `base64`. Only `get` returns the storage bucket and object key in `result.file`. The worker checkpoints files before normal idle shutdown or eviction and restores the checkpoint when a conversation opens a new sandbox. The worker accepts import URLs for hosts listed in `TRANSFER_HOSTS`. [Transfer configuration](../deploy/README.md#configuration)
 
 ### Tool calling
 

@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -74,16 +74,9 @@ class API:
     def get(self, conversation, path):
         return self.wait(conversation, self.submit(conversation, "file", {"kind": "get", "path": path}))["result"]["file"]
 
-    def object_location(self, url):
-        prefix = self.storage.meta.endpoint_url.rstrip("/") + "/"
-        assert url.startswith(prefix)
-        bucket, _, key = url.removeprefix(prefix).partition("/")
-        assert bucket and key
-        return unquote(bucket), unquote(key)
-
     def read_object(self, file):
-        bucket, key = self.object_location(file["url"])
-        body = self.storage.get_object(Bucket=bucket, Key=key)["Body"]
+        assert "url" not in file
+        body = self.storage.get_object(Bucket=file["bucket"], Key=file["key"])["Body"]
         try:
             return body.read()
         finally:
@@ -111,7 +104,7 @@ def verify_files(api, conversation):
     expected = {"sample." + suffix for suffix in ("txt", "py", "pdf", "docx", "xlsx", "pptx", "png", "mp4")}
     created_files = {file["path"]: file for file in created["result"]["files"]["created"]}
     assert set(created_files) == expected
-    assert all("url" not in file for file in created_files.values())
+    assert all({"url", "bucket", "key"}.isdisjoint(file) for file in created_files.values())
     assert api.read_object(api.get(conversation, "sample.png")).startswith(b"\x89PNG")
     summary = json.loads(created["result"]["stdout"])
     print("Video workload:", json.dumps(summary, sort_keys=True))
@@ -146,9 +139,9 @@ def verify_files(api, conversation):
         ("sample.docx", b"PK"), ("sample.xlsx", b"PK"), ("sample.pptx", b"PK"),
         ("sample.png", b"\x89PNG"), ("sample.mp4", b"\x00\x00\x00"),
     ):
-        assert "url" not in edited_files[name]
+        assert {"url", "bucket", "key"}.isdisjoint(edited_files[name])
         assert api.read_object(api.get(conversation, name)).startswith(signature), name
-    return api.object_location(api.get(conversation, "sample.txt")["url"])[0]
+    return api.get(conversation, "sample.txt")["bucket"]
 
 
 def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
@@ -162,7 +155,7 @@ def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
     completed = api.wait(conversation, initial)
     retry = api.submit(conversation, "run", payload, key)
     assert retry["id"] == completed["id"] and retry["status"] == "succeeded"
-    assert "url" not in completed["result"]["files"]["created"][0]
+    assert {"url", "bucket", "key"}.isdisjoint(completed["result"]["files"]["created"][0])
     assert api.read(conversation, "count.txt") == b"1"
     api.request(
         "POST", conversation + "/runs", {"language": "python", "code": "print('different')"},
@@ -214,13 +207,13 @@ def verify_links(api, conversation, download):
     written = api.wait(conversation, api.submit(
         conversation, "file", {"kind": "write", "path": "direct.txt", "text": "written"},
     ))
-    assert "url" not in written["result"]["file"]
+    assert {"url", "bucket", "key"}.isdisjoint(written["result"]["file"])
     assert api.read(conversation, "direct.txt") == b"written"
     edited = api.wait(conversation, api.submit(
         conversation, "file",
         {"kind": "edit", "path": "direct.txt", "old_text": "written", "new_text": "edited"},
     ))
-    assert "url" not in edited["result"]["file"]
+    assert {"url", "bucket", "key"}.isdisjoint(edited["result"]["file"])
     assert api.read_object(api.get(conversation, "direct.txt")) == b"edited"
     removed = api.wait(conversation, api.submit(
         conversation, "file", {"kind": "remove", "path": "direct.txt"},
@@ -230,10 +223,10 @@ def verify_links(api, conversation, download):
     if download:
         operation = api.submit(conversation, "file", {"kind": "import", "path": "uploaded.txt", "url": download})
         imported = api.wait(conversation, operation)
-        assert "url" not in imported["result"]["file"]
+        assert {"url", "bucket", "key"}.isdisjoint(imported["result"]["file"])
         assert api.read(conversation, "uploaded.txt") == b"uploaded\n"
         edited = api.run(conversation, "from pathlib import Path\np=Path('uploaded.txt')\np.write_text(p.read_text().upper())")
-        assert "url" not in edited["result"]["files"]["changed"][0]
+        assert {"url", "bucket", "key"}.isdisjoint(edited["result"]["files"]["changed"][0])
         assert api.read(conversation, "uploaded.txt") == b"UPLOADED\n"
 
 

@@ -1,7 +1,6 @@
 import hashlib
 from pathlib import Path
 from time import monotonic
-from urllib.parse import quote
 from uuid import UUID
 
 import boto3
@@ -61,9 +60,7 @@ def object_prefix(conversation_id: UUID) -> str:
 
 def file_info(settings: ServiceSettings, conversation_id: UUID, path: str, info: dict) -> FileInfo:
     key = object_prefix(conversation_id) + info["sha256"]
-    endpoint = settings.s3_endpoint_url.rstrip("/")
-    url = f"{endpoint}/{quote(settings.s3_bucket, safe='')}/{quote(key)}"
-    return FileInfo(path=path, **info, url=url)
+    return FileInfo(path=path, **info, bucket=settings.s3_bucket, key=key)
 
 
 def file_metadata(path: str, info: dict) -> dict:

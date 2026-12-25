@@ -126,4 +126,5 @@ class FileMetadata(BaseModel):
 
 
 class FileInfo(FileMetadata):
-    url: str
+    bucket: str
+    key: str
