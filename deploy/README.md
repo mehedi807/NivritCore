@@ -8,7 +8,30 @@ Start with a dedicated Linux host with at least two vCPUs, 2 GB of RAM, and 4 GB
 
 Before the first deploy, prepare the host: allow only port 22 (SSH) in `ufw`, install `fail2ban`, create `/opt/nivritcore` for the deploy user, and on worker hosts also register gVisor and create `/var/lib/nivritcore`. The deploy user needs passwordless sudo.
 
+### Persistent storage
+
+Use a dedicated local ext4 SSD filesystem mounted at `WORK_ROOT` (default `/var/lib/nivritcore`) with `project` and `quota` features and the `prjquota,nodev,nosuid,noexec` mount options. Provision the filesystem explicitly before starting the worker. Use Linux 5.14+ on amd64 or arm64 with `quotactl_fd` and Docker supporting this syscall for the trusted worker with `CAP_SYS_ADMIN`. See [Linux quota API](https://man7.org/linux/man-pages/man2/quotactl.2.html) and [Docker seccomp profile](https://github.com/moby/profiles/blob/main/seccomp/default.json).
+
+Run the following once as root on each newly provisioned worker. Preserve `host-id` with its filesystem for the life of the assignment. Never clone it to another host or regenerate it for an existing workspace tree. Reserve project IDs from 9999 upward for this deployment. Keep one worker process per host. The root and both subdirectories must be operator-controlled.
+
+```sh
+set -eu
+root=${WORK_ROOT:-/var/lib/nivritcore}
+findmnt -T "$root" -o SOURCE,FSTYPE,OPTIONS
+test "$(findmnt -n -T "$root" -o FSTYPE)" = ext4
+findmnt -n -T "$root" -o OPTIONS | grep -Eq '(^|,)prjquota(,|$)'
+install -d -m 0700 "$root" "$root/workspaces" "$root/runtime"
+if [ ! -e "$root/host-id" ]; then
+  test -z "$(ls -A "$root/workspaces")"
+  (umask 077 && cat /proc/sys/kernel/random/uuid > "$root/host-id")
+fi
+```
+
+The worker uses a disposable probe to confirm block and inode enforcement before registering. Its health check verifies Docker, runsc registration, quota access and a current database heartbeat. A missing or unhealthy host cannot accept new workspaces. Monitor available bytes and inodes, quota errors and startup timings in worker logs. Back up workspace data, permissions, extended attributes, project IDs, limits, host identity and PostgreSQL together. Physical disk recovery and host migration are manual.
+
 ### Database
+
+For v0.6.0 drain and stop the old stack. Preserve the previous database and bucket separately. Start with an empty application database. Alembic refuses an in-place upgrade with conversations or workers.
 
 `DATABASE_URL` points at any PostgreSQL server reachable over the network with SSL, whether managed or self-hosted. Use the form `postgresql+asyncpg://user:password@host:5432/database?ssl=require`. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) do not require SSL; every other host requires SSL, and `?ssl=require` is honored explicitly.
 
@@ -16,7 +39,7 @@ The API opens one additional PostgreSQL connection per API process to listen for
 
 Copy `.env.example` to `.env`. Set `DATABASE_URL` and pair each application ID with its own token in `GATEWAY_TOKENS`. Keep the application ID when rotating its token so it retains access to its conversations.
 
-Configure a dedicated, private, unversioned S3-compatible bucket. Set the same `S3_ENDPOINT_URL` and `S3_BUCKET` on the API and worker. The worker requires credentials scoped to listing, reading, writing, and deleting objects in that bucket. For Cloudflare R2, use the endpoint `https://<account-id>.r2.cloudflarestorage.com`, region `auto`, and a bucket-scoped Object Read & Write token. The trusted AI backend uses its existing storage credentials to read objects using the returned bucket and key. Set `TRANSFER_HOSTS` to a JSON array of the exact public HTTPS hostnames used for file imports. [R2 API tokens](https://developers.cloudflare.com/r2/api/tokens/)
+For optional exports configure a dedicated private unversioned bucket on the worker with `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and write/delete access. For skills set `SKILLS_BUCKET` and grant list/read access. Local operations work with R2 disabled. For Cloudflare R2, use the endpoint `https://<account-id>.r2.cloudflarestorage.com`, region `auto`, and a bucket-scoped Object Read & Write token. The trusted AI backend uses its existing storage credentials to read objects using the returned bucket and key. Set `TRANSFER_HOSTS` to a JSON array of the exact public HTTPS hostnames used for file imports. [R2 API tokens](https://developers.cloudflare.com/r2/api/tokens/)
 
 Run the three role commands in order: migrations once, then the API, then the worker. The worker role runs `sandbox-check` before starting the worker. When upgrading an existing stack, use the same role commands with `--build` and `--remove-orphans` if the previous API container still holds the port.
 
@@ -26,7 +49,7 @@ docker compose -f docker-compose.api.yml up -d --build
 docker compose -f docker-compose.worker.yml up -d --build
 ```
 
-Set `WORK_ROOT` to an absolute staging path on the Docker host. Allow for approximately twice `MAX_SAVED_BYTES` per worker slot, plus space for PostgreSQL and container images. Consider a separate staging filesystem if the disk is shared with other services.
+Budget SSD space for persistent users plus concurrent transfers. Hard limits count allocated filesystem blocks (rounded down to KiB for configuration) and all inodes, including directories.
 
 | Setting | Default |
 | --- | --- |
@@ -35,10 +58,15 @@ Set `WORK_ROOT` to an absolute staging path on the Docker host. Allow for approx
 | `MAX_RUN_SECONDS` | 300 |
 | `MAX_WAIT_SECONDS` | 60 (allowed range 1–110) |
 | `MAX_FILE_BYTES` | 200,000,000 |
-| `MAX_SAVED_BYTES` | 500,000,000 per conversation |
-| `MAX_SAVED_FILES` | 2,048 per conversation |
-| `TOTAL_WORKER_SLOTS` | 1 slot shared by code runs and file operations across all workers |
-| `PER_WORKER_SLOTS` | 1 concurrent slot per worker process |
+| `MAX_SAVED_BYTES` | 500,000,000 per user |
+| `MAX_SAVED_FILES` | 2,048 per user |
+| `TOTAL_WORKER_SLOTS` | 1 concurrent run across workers |
+| `PER_WORKER_SLOTS` | 1 concurrent run per worker |
+| `PER_USER_SLOTS` | 2 runs, subject to both limits above |
+| `MAX_IDLE_CONTAINERS` | 1 per worker |
+| `FILE_SLOTS` | 1 concurrent local file operation per worker |
+| `TRANSFER_SLOTS` | 1 concurrent transfer job per worker |
+| `EXPORT_RETENTION_DAYS` | 1 day |
 | `WORKER_HEARTBEAT_SECONDS` | 5 |
 | `WORKER_STALE_SECONDS` | 60 |
 | `MAX_QUEUED_PER_CONVERSATION` | 8 waiting operations |
@@ -51,13 +79,11 @@ Set `WORK_ROOT` to an absolute staging path on the Docker host. Allow for approx
 | `MAX_OUTPUT_BYTES` | 65,536 per output stream |
 | `TRANSFER_TIMEOUT_SECONDS` | 60 |
 
-The worker keeps each conversation's container alive between operations and reserves it to that worker. Local files are uploaded on explicit delivery requests and checkpointed to object storage before idle shutdown after `SANDBOX_IDLE_SECONDS` or eviction. A new conversation evicts the least recently used idle sandbox when the worker already holds `PER_WORKER_SLOTS` sandboxes. When a conversation opens a fresh container, its last checkpoint is restored from object storage. Budget CPU, memory, and staging space for up to `PER_WORKER_SLOTS` live sandboxes per worker.
+Each user can reuse a warm container until idle expiry or eviction. A concurrent run in another conversation gets a temporary container. Files persist on SSD even if the worker is killed. Termination stops new claims and drains running jobs. Increase the Compose stop grace period if overriding job limits beyond ten minutes. Size RAM for active and idle containers. Keep production execution limits unchanged until benchmarked.
 
 ## Multi-VPS deployment
 
-Run each role with its own Compose file: `docker-compose.migrate.yml` runs `alembic upgrade head` once before the API or workers start, `docker-compose.api.yml` runs the API, and `docker-compose.worker.yml` runs `sandbox-check` and the worker with the Docker socket and gVisor. Run migrations once before deploying the API or worker. For the upgrade to local workspaces, drain operations and stop the old workers before starting the new API and workers. Deploy the API and worker from the same release, set `NIVRITCORE_SANDBOX_IMAGE` to a compatible independently published sandbox image, and adapt the client tool integration to the new file operation contracts.
-
-Point every host at the same external PostgreSQL server via `DATABASE_URL` and configure the same S3 endpoint and bucket on the API and workers. Workers register in the `workers` table and send heartbeats; they claim operations directly from PostgreSQL, so no load balancer is needed in front of workers. Put your gateway or reverse proxy in front of the API and point it at the API URL.
+Deploy matching API, worker and sandbox versions. Set `NIVRITCORE_SANDBOX_IMAGE` to the matching image tag. Point every host to the same PostgreSQL database. Workers claim work only for their host UUID. Disconnected hosts keep their assignments.
 
 ## Reverse proxies
 
@@ -94,8 +120,25 @@ python3 tests/live.py --url https://tunnel.example.com --long-run
 
 `--capacity` assumes `TOTAL_WORKER_SLOTS=1` and `PER_WORKER_SLOTS=1`. Use `--long-run` to check that a 295-second operation can complete through the proxy. The live tests also close a submission connection before reading its response, then retry with the same key and check that the program ran once. To test imports, set `NIVRITCORE_TEST_DOWNLOAD_URL` to a presigned URL for a file containing `uploaded\n`. The suite reads imported files locally and checks explicit file delivery from object storage.
 
-Use `--keep` to leave a conversation. Record its ID and wait for the sandbox idle checkpoint to complete before restarting the API and worker. Then run `python3 tests/live.py --url <endpoint> --resume <conversation-id>`. Changes after the last checkpoint may be lost on an unexpected worker or host failure. Delete the conversation when finished. For expiry, set `last_used_at` on a disposable test conversation to a date past the retention cutoff, then verify that the API returns `410 conversation_expired` and the worker has deleted its prefix from the bucket.
+Use `--keep`, record the conversation ID, restart the worker, and run `python3 tests/live.py --url <endpoint> --resume <conversation-id>`. Remove the test workspace when finished.
 
-The rendering test compares decoded video frames and rasterized PDF pages with reference images. It also checks Arabic joining and direction and the formation of Bengali and Devanagari glyph clusters. The video sample is a two-second 1280×720 clip encoded at 30 fps. The test prints the encoding time. Record the host specifications alongside the timing. With `--startup`, the suite checks that code begins within five seconds of submission after writing into a workspace holding a 90 MB file and within one second on the next run in the same conversation.
+### Release checks
+
+On a disposable Linux host with Docker, runsc, sudo and ext4 tools, use the project images and a temporary loop-mounted filesystem. The script creates a new image file and a temporary PostgreSQL container. It checks restart, concurrency, timeouts, workspace deletion, isolation, quotas and local operation with R2 disabled.
+
+```sh
+docker build --target worker -t nivritcore-worker:test .
+docker build -f sandbox/Dockerfile -t nivritcore-sandbox:test .
+SANDBOX_IMAGE=nivritcore-sandbox:test bash tests/runtime.sh
+```
+
+For comparison, run the v0.6.0 benchmark script on the same otherwise idle test worker against each release sequentially. Use separate disposable databases and storage, enable R2 for v0.5.8, set `SANDBOX_IDLE_SECONDS=10` for both and keep CPU and memory settings equal. Pass the block device name containing the workspace. Save JSON output for each version and compare repeated samples at 0, 10 and 400 MB. Disk counters are host device deltas and may include unrelated or delayed I/O.
+
+```sh
+python tests/benchmark.py v0.5.8 "$DEVICE" --url "$API_URL"
+python tests/benchmark.py v0.6.0 "$DEVICE" --url "$API_URL"
+```
+
+The rendering test compares decoded video frames and rasterized PDF pages with reference images. It also checks Arabic joining and direction and the formation of Bengali and Devanagari glyph clusters. The video sample is a 30-second 1920×1080 clip encoded at 30 fps. The test prints the encoding time. Record the host specifications alongside the timing. With `--startup`, the suite checks that code begins within five seconds of submission after writing into a workspace holding a 90 MB file and within one second on the next run in the same conversation.
 
 Check release images for current Debian and PyPI packages. Keep the license notices included by the Debian packages and Python distributions. Record the chosen base image, the resolved package versions, and applicable corresponding-source locations when distributing images. The sandbox image uses pypdf and Poppler for PDF work.

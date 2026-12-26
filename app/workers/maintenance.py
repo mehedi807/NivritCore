@@ -1,150 +1,78 @@
 import asyncio
 import logging
-import socket
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
 
-from sqlalchemy import delete, or_, select, update
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy import and_, delete, or_, select, update
 
-from app.features.conversations.models import Conversation
-from app.features.operations.models import Operation, Sandbox, Worker
-from app.features.operations.service import ACTIVE, lock_queue
-from app.features.operations.storage import Storage
+from app.features.conversations.models import Conversation, Workspace
+from app.features.operations.models import Operation, Worker
+from app.features.operations.service import lock_queue
+from app.features.operations.storage import export_key
 from app.workers.recovery import recover_operations
 
-logger = logging.getLogger("nivritcore.worker")
 
-
-async def register_worker(
-    sessions: async_sessionmaker, worker_id: UUID, hostname: str, capacity: int, tools: dict
-) -> None:
+async def register_worker(sessions, worker_id, host_id, hostname, capacity, tools, free_bytes):
     now = datetime.now(UTC)
     async with sessions.begin() as session:
-        session.add(
-            Worker(
-                id=worker_id, hostname=hostname, started_at=now, heartbeat_at=now,
-                capacity=capacity, tools=tools,
-            )
-        )
+        await lock_queue(session)
+        # The exclusive local lock and Docker reconciliation precede registration.
+        previous = await session.scalar(delete(Worker).where(Worker.host_id == host_id).returning(Worker.id))
+        if previous:
+            await recover_operations(session, Operation.worker_id == previous, now)
+        session.add(Worker(id=worker_id, host_id=host_id, hostname=hostname, started_at=now,
+                           heartbeat_at=now, capacity=capacity, tools=tools, free_bytes=free_bytes))
 
 
-async def heartbeat(
-    sessions: async_sessionmaker,
-    worker_id: UUID,
-    capacity: int = 1,
-    tools: dict | None = None,
-    hostname: str | None = None,
-) -> None:
-    now = datetime.now(UTC)
+async def heartbeat(sessions, worker_id, free_bytes, draining=False):
     async with sessions.begin() as session:
+        values = dict(heartbeat_at=datetime.now(UTC), free_bytes=free_bytes)
+        if draining:
+            values["capacity"] = 0
         updated = await session.scalar(
-            update(Worker)
-            .where(Worker.id == worker_id)
-            .values(heartbeat_at=now)
-            .returning(Worker.id)
+            update(Worker).where(Worker.id == worker_id).values(**values).returning(Worker.id)
         )
         if updated is None:
-            session.add(
-                Worker(
-                    id=worker_id, hostname=hostname or socket.gethostname(),
-                    started_at=now, heartbeat_at=now,
-                    capacity=capacity, tools=tools or {},
-                )
-            )
+            raise RuntimeError("Worker registration lost")
 
 
-async def unregister_worker(sessions: async_sessionmaker, worker_id: UUID) -> None:
+async def unregister_worker(sessions, worker_id):
     async with sessions.begin() as session:
+        await lock_queue(session)
+        await recover_operations(session, Operation.worker_id == worker_id)
         await session.execute(delete(Worker).where(Worker.id == worker_id))
 
 
-async def sweep_stale_workers(sessions: async_sessionmaker, stale_seconds: int) -> None:
+async def sweep_stale_workers(sessions, stale_seconds):
     cutoff = datetime.now(UTC) - timedelta(seconds=stale_seconds)
-    async with sessions() as discovery:
-        stale_ids = (await discovery.scalars(
-            select(Worker.id).where(Worker.heartbeat_at < cutoff)
+    async with sessions.begin() as session:
+        await lock_queue(session)
+        stale = list(await session.scalars(
+            delete(Worker).where(Worker.heartbeat_at < cutoff).returning(Worker.id)
+        ))
+        if stale:
+            await recover_operations(session, Operation.worker_id.in_(stale))
+
+
+async def expire(sessions, settings, storage, host_id):
+    now = datetime.now(UTC)
+    async with sessions.begin() as session:
+        old = select(Operation.id).where(
+            or_(Operation.finished_at < now - timedelta(days=settings.retention_days),
+                and_(Operation.request_key.is_(None), Operation.kind.in_(("usage", "list", "stat")),
+                     Operation.finished_at < now - timedelta(minutes=1))),
+            Operation.export_until.is_(None),
+        ).limit(500)
+        await session.execute(delete(Operation).where(Operation.id.in_(old)))
+        exports = (await session.execute(
+            select(Operation.id, Operation.conversation_id).join(Conversation).join(Workspace)
+            .where(Workspace.host_id == host_id, Operation.finished_at.is_not(None),
+                   Operation.export_until <= now).order_by(Operation.export_until).limit(100)
         )).all()
-    for worker_id in stale_ids:
+    for op_id, conversation_id in exports:
+        try:
+            await asyncio.to_thread(storage.remove, export_key(conversation_id, op_id))
+        except Exception as exc:
+            logging.warning("export_expiry_failed type=%s", type(exc).__name__)
+            break
         async with sessions.begin() as session:
-            await lock_queue(session)
-            now = datetime.now(UTC)
-            stale = await session.scalar(
-                select(Worker.id)
-                .where(
-                    Worker.id == worker_id,
-                    Worker.heartbeat_at < now - timedelta(seconds=stale_seconds),
-                )
-                .with_for_update(skip_locked=True)
-            )
-            if stale is None:
-                continue
-            await recover_operations(session, Operation.worker_id == worker_id, now)
-            await session.execute(delete(Worker).where(Worker.id == worker_id))
-
-
-async def expire(sessions: async_sessionmaker, retention_days: int) -> None:
-    async with sessions.begin() as session:
-        await lock_queue(session)
-        active = select(Operation.id).where(
-            Operation.conversation_id == Conversation.id, Operation.status.in_(ACTIVE)
-        ).exists()
-        cutoff = datetime.now(UTC) - timedelta(days=retention_days)
-        conversations = await session.scalars(
-            select(Conversation)
-            .where(Conversation.state == "active", Conversation.last_used_at <= cutoff, ~active)
-            .order_by(Conversation.last_used_at)
-            .limit(100)
-            .with_for_update(skip_locked=True)
-        )
-        for conversation in conversations:
-            conversation.state = "expired"
-            session.add(Operation(conversation_id=conversation.id, kind="purge"))
-
-
-async def begin_cleanup(
-    sessions: async_sessionmaker, stale_seconds: int
-) -> tuple[UUID, dict] | None:
-    async with sessions.begin() as session:
-        await lock_queue(session)
-        now = datetime.now(UTC)
-        cutoff = now - timedelta(seconds=stale_seconds)
-        pending = select(Operation.id).where(
-            Operation.conversation_id == Conversation.id, Operation.status.in_(ACTIVE)
-        ).exists()
-        conversation = await session.scalar(
-            select(Conversation)
-            .where(
-                Conversation.storage_dirty.is_(True), Conversation.state == "active",
-                ~pending,
-                ~select(Sandbox.conversation_id).where(Sandbox.conversation_id == Conversation.id).exists(),
-                or_(Conversation.cleaning_at.is_(None), Conversation.cleaning_at <= cutoff),
-            )
-            .order_by(Conversation.last_used_at)
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
-        if conversation is None:
-            return None
-        conversation.cleaning_at = now
-        return conversation.id, conversation.files
-
-
-async def clean_objects(
-    sessions: async_sessionmaker, storage: Storage, conversation_id: UUID, files: dict
-) -> None:
-    success = False
-    try:
-        await asyncio.to_thread(storage.prune, conversation_id, files)
-    except Exception as exc:
-        logger.warning("object_cleanup_failed type=%s", type(exc).__name__)
-    else:
-        success = True
-    finally:
-        async with sessions.begin() as session:
-            values = {"cleaning_at": None}
-            if success:
-                values["storage_dirty"] = False
-            await session.execute(
-                update(Conversation).where(Conversation.id == conversation_id).values(**values)
-            )
+            await session.execute(update(Operation).where(Operation.id == op_id).values(export_until=None))

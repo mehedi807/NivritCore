@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.features.operations.jobs import PURGES
 from app.features.operations.models import Operation, Worker
 from app.features.operations.service import lock_queue
 from app.features.operations.waits import notify_operations
@@ -19,7 +20,7 @@ async def recover_operations(
     now = now or datetime.now(UTC)
     failed = await session.scalars(
         update(Operation)
-        .where(Operation.status == "running", Operation.kind != "purge", condition)
+        .where(Operation.status == "running", Operation.kind.not_in(PURGES), condition)
         .values(
             status="failed", payload={}, result=dict(INTERRUPTED),
             finished_at=now, worker_id=None,
@@ -28,7 +29,7 @@ async def recover_operations(
     )
     await session.execute(
         update(Operation)
-        .where(Operation.status == "running", Operation.kind == "purge", condition)
+        .where(Operation.status == "running", Operation.kind.in_(PURGES), condition)
         .values(
             status="queued", started_at=None, worker_id=None,
             available_at=now + timedelta(seconds=30),

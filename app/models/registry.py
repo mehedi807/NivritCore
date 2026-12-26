@@ -1,4 +1,4 @@
-from app.features.conversations.models import Conversation
-from app.features.operations.models import Operation, Sandbox, Worker
+from app.features.conversations.models import Conversation, Workspace
+from app.features.operations.models import Operation, Worker
 
-__all__ = ["Conversation", "Operation", "Sandbox", "Worker"]
+__all__ = ["Conversation", "Operation", "Workspace", "Worker"]

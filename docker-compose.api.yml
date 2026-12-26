@@ -3,8 +3,6 @@ x-database-environment: &database-environment
 
 x-service-environment: &service-environment
   <<: *database-environment
-  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:?Set S3_ENDPOINT_URL in .env}
-  S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET in .env}
   TOTAL_WORKER_SLOTS: ${TOTAL_WORKER_SLOTS:-}
   PER_WORKER_SLOTS: ${PER_WORKER_SLOTS:-}
   WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-}

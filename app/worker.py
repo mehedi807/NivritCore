@@ -1,94 +1,82 @@
 import asyncio
+import fcntl
 import logging
-import shutil
+import os
 import signal
 import socket
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.config import ServiceSettings, WorkerSettings
+from app.core.config import WorkerSettings
 from app.core.database import make_engine
 from app.features.operations import sandbox
 from app.features.operations.models import Worker
+from app.features.operations.service import healthy
 from app.features.operations.storage import Storage
-from app.workers.executor import finish, handle, process_job
-from app.workers.maintenance import (
-    begin_cleanup,
-    clean_objects,
-    expire,
-    heartbeat,
-    register_worker,
-    sweep_stale_workers,
-    unregister_worker,
-)
+from app.workers import quotas
+from app.workers.maintenance import register_worker, unregister_worker
 from app.workers.recovery import recover
-from app.workers.sandboxes import prune_dead, reconcile as reconcile_sandboxes
-from app.workers.scheduler import claim, schedule
-
-logger = logging.getLogger("nivritcore.worker")
+from app.workers.sandboxes import Pool
+from app.workers.scheduler import schedule
 
 
 async def main():
     settings = WorkerSettings()
-    settings.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    loop = asyncio.get_running_loop()
-    loop.set_default_executor(ThreadPoolExecutor(max_workers=settings.per_worker_slots + 2))
-    engine = make_engine(settings)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    storage = Storage(settings)
-    worker_id = uuid4()
-    hostname = socket.gethostname()
-    registered = False
-    current = asyncio.current_task()
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    with (settings.work_root / "host-id").open() as identity:
+        fcntl.flock(identity, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        host_id = UUID(identity.read().strip())
+        for name in ("runtime", "workspaces"):
+            (settings.work_root / name).mkdir(mode=0o700, exist_ok=True)
+        stopping = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stopping.set)
+        loop.set_default_executor(ThreadPoolExecutor(
+            max_workers=settings.per_worker_slots + settings.file_slots + settings.transfer_slots + 3
+        ))
+        sandbox.reconcile(settings, host_id)
+        free = quotas.check(settings)
+        tools = sandbox.versions(settings)
+        engine = make_engine(settings)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        worker_id = uuid4()
         try:
-            loop.add_signal_handler(sig, current.cancel)
-        except (NotImplementedError, RuntimeError):
-            pass
-    try:
-        for path in settings.work_root.glob("job-*"):
-            if path.is_dir() and not path.is_symlink():
-                await asyncio.to_thread(shutil.rmtree, path)
-        try:
-            await asyncio.to_thread(storage.check)
-        except (BotoCoreError, ClientError):
-            raise RuntimeError("Object storage readiness check failed") from None
-        tools = await asyncio.to_thread(sandbox.versions, settings)
-        await recover(sessions, settings.worker_stale_seconds)
-        await register_worker(
-            sessions, worker_id, hostname, settings.per_worker_slots, tools
-        )
-        registered = True
-        await prune_dead(sessions, settings)
-        await reconcile_sandboxes(sessions, settings)
-        await schedule(sessions, settings, storage, worker_id, tools)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        if registered:
-            await unregister_worker(sessions, worker_id)
-        await engine.dispose()
+            await recover(sessions, settings.worker_stale_seconds)
+            await register_worker(sessions, worker_id, host_id, socket.gethostname(),
+                                  settings.per_worker_slots, tools, free)
+            try:
+                await schedule(sessions, settings, Storage(settings), worker_id, Pool(settings, host_id), stopping)
+            finally:
+                await unregister_worker(sessions, worker_id)
+        finally:
+            await engine.dispose()
 
 
 async def healthcheck() -> bool:
-    settings = ServiceSettings()
-    engine = make_engine(settings)
-    sessions = async_sessionmaker(engine)
+    settings = WorkerSettings()
+    host_id = UUID((settings.work_root / "host-id").read_text().strip())
+    runtimes = sandbox.docker("info", "--format", "{{json .Runtimes}}", timeout=3)
+    if b'"runsc"' not in runtimes.stdout:
+        return False
+    with os.scandir(settings.work_root / "runtime"):
+        pass
+    fd = os.open(settings.work_root / "workspaces", os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        async with sessions() as session:
-            cutoff = datetime.now(UTC) - timedelta(seconds=settings.worker_stale_seconds)
-            worker_id = await session.scalar(
-                select(Worker.id)
-                .where(Worker.hostname == socket.gethostname(), Worker.heartbeat_at > cutoff)
-                .limit(1)
-            )
-            return worker_id is not None
+        probe = quotas.control(fd, quotas.PROBE_PROJECT)
+        if not (probe.blocks and probe.inodes):
+            return False
+    finally:
+        os.close(fd)
+    engine = make_engine(settings)
+    try:
+        async with async_sessionmaker(engine)() as session:
+            return bool(await session.scalar(select(Worker.id).where(
+                Worker.host_id == host_id, Worker.hostname == socket.gethostname(), healthy(settings),
+            )))
     finally:
         await engine.dispose()
 

@@ -1,16 +1,15 @@
 import asyncio
-from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy import delete
 
 from app.core.dependencies import AppSettings, ApplicationID, DatabaseSession
 from app.features.operations import service
-from app.features.operations.models import Operation, Sandbox
-from app.features.operations.schemas import FileMetadata, FilePath, FileRequest, OperationResponse, RunRequest
-from app.features.operations.storage import file_metadata
+from app.features.operations.models import Operation
+from app.features.operations.schemas import Scope, FileMetadata, FilePath, FileRequest, OperationResponse, RunRequest
 from app.features.operations.tools import TOOLS
 
 router = APIRouter()
@@ -47,7 +46,7 @@ async def change_file(
 ) -> OperationResponse:
     operation = await service.submit(
         session, settings, application_id, conversation_id, request_key,
-        payload.kind, payload.model_dump(exclude={"kind"}),
+        payload.kind, payload.model_dump(exclude={"kind"}, exclude_defaults=True),
     )
     return operation_response(response, operation)
 
@@ -120,37 +119,65 @@ async def delete_conversation(
     return operation_response(response, operation)
 
 
-@router.get(CONVERSATION + "/files")
+async def worker_request(request, session, settings, application_id, conversation_id, kind, payload):
+    operation = await service.submit(
+        session, settings, application_id, conversation_id, None, kind, payload
+    )
+    try:
+        return await wait_for_metadata(request, settings, application_id, conversation_id, operation.id)
+    finally:
+        # These GET requests have no public operation URL or idempotency key.
+        # Cancel unclaimed work and discard the transient response after reading.
+        await session.execute(delete(Operation).where(
+            Operation.id == operation.id, Operation.status != "running",
+        ))
+        await session.commit()
+
+
+async def wait_for_metadata(request, settings, application_id, conversation_id, operation_id):
+    # Never hold a DB connection while waiting for the worker.
+    with request.app.state.operation_events.register(operation_id) as event:
+        deadline = asyncio.get_running_loop().time() + min(10, settings.max_wait_seconds)
+        while True:
+            event.clear()
+            async with request.app.state.session_factory() as current:
+                row = await service.get_operation(
+                    current, settings, application_id, conversation_id, operation_id
+                )
+            if row.status not in service.ACTIVE:
+                if row.status == "succeeded":
+                    return row.result
+                reason = row.result["reason"]
+                if reason in ("file_not_found", "invalid_path"):
+                    raise service.ServiceError(404, "file_not_found", "File not found")
+                raise service.unavailable()
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise service.unavailable()
+            try:
+                await asyncio.wait_for(event.wait(), remaining)
+            except TimeoutError:
+                pass
+
+
+@router.get(CONVERSATION + "/files", response_model_exclude_none=True)
 async def list_files(
-    conversation_id: UUID, application_id: ApplicationID, session: DatabaseSession, settings: AppSettings,
+    request: Request, conversation_id: UUID, application_id: ApplicationID, session: DatabaseSession,
+    settings: AppSettings, scope: Scope = "conversation",
 ) -> list[FileMetadata]:
-    conversation = await service.find_conversation(session, application_id, conversation_id, lock=True)
-    service.require_active(conversation, settings)
-    conversation.last_used_at = datetime.now(UTC)
-    workspace = await session.get(Sandbox, conversation_id)
-    files = workspace.files if workspace is not None else conversation.files
-    await session.commit()
-    return [
-        file_metadata(path, info)
-        for path, info in sorted(files.items())
-    ]
+    result = await worker_request(request, session, settings, application_id, conversation_id,
+                                  "list", {"scope": scope})
+    return result["files"]
 
 
 @router.get(CONVERSATION + "/file")
 async def read_file(
-    conversation_id: UUID, path: FilePath, application_id: ApplicationID, session: DatabaseSession,
-    settings: AppSettings,
+    request: Request, conversation_id: UUID, path: FilePath, application_id: ApplicationID,
+    session: DatabaseSession, settings: AppSettings, scope: Scope = "conversation",
 ) -> FileMetadata:
-    conversation = await service.find_conversation(session, application_id, conversation_id, lock=True)
-    service.require_active(conversation, settings)
-    workspace = await session.get(Sandbox, conversation_id)
-    files = workspace.files if workspace is not None else conversation.files
-    info = files.get(path)
-    if info is None:
-        raise service.ServiceError(404, "file_not_found", "File not found")
-    conversation.last_used_at = datetime.now(UTC)
-    await session.commit()
-    return file_metadata(path, info)
+    result = await worker_request(request, session, settings, application_id, conversation_id,
+                                  "stat", {"scope": scope, "path": path})
+    return result["file"]
 
 
 @router.get("/runtime")

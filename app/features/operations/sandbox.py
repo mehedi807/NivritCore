@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -10,9 +11,8 @@ from uuid import UUID
 from app.core.config import WorkerSettings
 
 CONTAINER_LABEL = "org.nivritcore.sandbox=true"
-CONVERSATION_LABEL = "org.nivritcore.conversation"
+HOST_LABEL = "org.nivritcore.host"
 READY = "ready"
-SHUTDOWN = "shutdown"
 POLL_SECONDS = 0.05
 STARTUP_SECONDS = 60
 
@@ -23,17 +23,9 @@ class SandboxError(Exception):
 
 @dataclass(frozen=True)
 class Sandbox:
-    conversation_id: UUID
     name: str
     input: Path
     output: Path
-    created: bool = False
-
-
-@dataclass(frozen=True)
-class Container:
-    name: str
-    conversation_id: UUID | None
 
 
 def docker(*args: str, timeout: int = 15, required: bool = True) -> subprocess.CompletedProcess:
@@ -49,7 +41,7 @@ def docker(*args: str, timeout: int = 15, required: bool = True) -> subprocess.C
     return result
 
 
-def sandbox_options(settings: WorkerSettings, conversation_id: UUID | None = None) -> list[str]:
+def sandbox_options(settings: WorkerSettings, host_id: UUID | None = None) -> list[str]:
     options = [
         "--runtime=runsc", "--pull=never", "--network=none", "--ipc=none",
         "--read-only", "--init=false", "--cap-drop=ALL", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE",
@@ -59,32 +51,12 @@ def sandbox_options(settings: WorkerSettings, conversation_id: UUID | None = Non
         f"--cpus={settings.sandbox_cpus}", f"--pids-limit={settings.sandbox_processes}",
         f"--ulimit=nproc={settings.sandbox_processes}:{settings.sandbox_processes}",
         "--ulimit=nofile=512:512", "--ulimit=core=0:0",
-        f"--tmpfs=/workspace:rw,noexec,nosuid,nodev,size={settings.max_saved_bytes}",
         f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={settings.sandbox_scratch_bytes}",
         "--log-driver=none", f"--label={CONTAINER_LABEL}",
     ]
-    if conversation_id is not None:
-        options.append(f"--label={CONVERSATION_LABEL}={conversation_id}")
+    if host_id is not None:
+        options.append(f"--label={HOST_LABEL}={host_id}")
     return options
-
-
-def container_name(conversation_id: UUID) -> str:
-    return f"nivritcore-{conversation_id}"
-
-
-def paths(settings: WorkerSettings, conversation_id: UUID) -> tuple[Path, Path]:
-    root = settings.work_root / "sandboxes" / str(conversation_id)
-    return root / "in", root / "out"
-
-
-def handle(
-    settings: WorkerSettings, conversation_id: UUID, created: bool = False,
-    name: str | None = None,
-) -> Sandbox:
-    source, output = paths(settings, conversation_id)
-    return Sandbox(
-        conversation_id, name or container_name(conversation_id), source, output, created,
-    )
 
 
 def inspect(name: str) -> dict | None:
@@ -115,55 +87,28 @@ def wait_ready(container: Sandbox, timeout: int = STARTUP_SECONDS) -> None:
         time.sleep(POLL_SECONDS)
 
 
-def ensure(
-    worker_id: UUID, conversation_id: UUID, settings: WorkerSettings, prepare=None,
-    snapshot_id: UUID | None = None,
-) -> Sandbox:
-    container = handle(settings, conversation_id)
-    state = inspect(container.name)
-    if state is not None and state.get("Running"):
-        container.output.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return handle(settings, conversation_id)
-    baseline = container.output / f"files-{snapshot_id}" if snapshot_id is not None else None
-    if baseline is not None and not baseline.is_dir():
-        raise SandboxError("The local workspace snapshot is missing")
-    removed = docker("rm", "-f", container.name, required=False)
-    if removed.returncode and b"No such container" not in removed.stderr:
-        raise SandboxError("Docker could not remove the stopped sandbox")
-    if container.input.exists():
-        shutil.rmtree(container.input)
+def create(host_id: UUID, execution_id: UUID, workspace: Path, settings: WorkerSettings) -> Sandbox:
+    root = settings.work_root / "runtime" / str(execution_id)
+    container = Sandbox(f"nivritcore-{execution_id}", root / "in", root / "out")
     container.input.mkdir(mode=0o700, parents=True)
-    container.output.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for item in container.output.iterdir():
-        if item != baseline:
-            if item.is_dir() and not item.is_symlink():
-                shutil.rmtree(item)
-            else:
-                item.unlink()
-    if baseline is not None:
-        shutil.copytree(baseline, container.input / "files")
-        (container.input / "baseline").write_text(str(snapshot_id))
-    elif prepare is not None:
-        prepare(container.input)
-    else:
-        (container.input / "files").mkdir(mode=0o700)
+    container.output.mkdir(mode=0o700)
+    started = time.monotonic()
     try:
         docker(
-            "create", f"--name={container.name}",
-            *sandbox_options(settings, conversation_id),
+            "create", f"--name={container.name}", *sandbox_options(settings, host_id),
+            f"--mount=type=bind,source={workspace},target=/workspace",
             f"--mount=type=bind,source={container.input},target=/nivrit-input,readonly",
             f"--mount=type=bind,source={container.output},target=/nivrit-output",
             settings.sandbox_image,
         )
         docker("start", container.name)
         wait_ready(container)
-    except SandboxError:
-        if baseline is None:
-            stop(container)
-        else:
-            docker("rm", "-f", container.name, required=False)
+    except (SandboxError, OSError):
+        stop(container)
         raise
-    return handle(settings, conversation_id, created=True)
+    logging.info("container_created name=%s duration_ms=%d", container.name,
+                 (time.monotonic() - started) * 1000)
+    return container
 
 
 def submit(
@@ -209,52 +154,28 @@ def submit(
         time.sleep(POLL_SECONDS)
 
 
-def stop(container: Sandbox | str) -> None:
-    if isinstance(container, str):
-        docker("stop", "--time=5", container, required=False)
-        docker("rm", "-f", container, required=False)
-        return
-    try:
-        container.output.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (container.output / SHUTDOWN).write_text("")
-    except OSError:
-        pass
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and is_running(container.name):
-        time.sleep(POLL_SECONDS)
-    docker("stop", "--time=5", container.name, required=False)
-    removed = docker("rm", "-f", container.name, required=False)
+def remove(name: str) -> None:
+    removed = docker("rm", "-f", name, required=False)
     if removed.returncode and b"No such container" not in removed.stderr:
         raise SandboxError("Docker could not remove the sandbox")
-    shutil.rmtree(container.input, ignore_errors=True)
-    shutil.rmtree(container.output, ignore_errors=True)
-    try:
-        container.input.parent.rmdir()
-    except OSError:
-        pass
 
 
-def list_containers() -> list[Container]:
-    result = docker(
-        "ps", "-a", "--filter", f"label={CONTAINER_LABEL}",
-        "--format", f'{{{{.Names}}}}\t{{{{.Label "{CONVERSATION_LABEL}"}}}}',
-    )
-    containers = []
-    for line in result.stdout.decode(errors="replace").splitlines():
-        name, _, value = line.partition("\t")
-        if not name:
-            continue
-        try:
-            conversation_id = UUID(value.strip())
-        except ValueError:
-            conversation_id = None
-        containers.append(Container(name, conversation_id))
-    return containers
+def stop(container: Sandbox) -> None:
+    remove(container.name)
+    shutil.rmtree(container.input.parent, ignore_errors=True)
 
 
-def remove_stale() -> None:
-    for container in list_containers():
-        docker("rm", "-f", container.name, required=False)
+def reconcile(settings: WorkerSettings, host_id: UUID) -> None:
+    # Called only at startup under an exclusive lock on the host identity file.
+    result = docker("ps", "-a", "--filter", f"label={HOST_LABEL}={host_id}",
+                    "--filter", f"label={CONTAINER_LABEL}", "--format", "{{.Names}}")
+    for name in result.stdout.decode().splitlines():
+        remove(name)
+    for path in (settings.work_root / "runtime").iterdir():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
 
 
 def versions(settings: WorkerSettings) -> dict:

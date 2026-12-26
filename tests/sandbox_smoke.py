@@ -1,355 +1,189 @@
-"""Smoke-test kept-alive sandboxes against Docker and a migrated PostgreSQL database."""
+"""Integration check for a disposable PostgreSQL database, ext4 project quotas and runsc."""
 
-import argparse
 import asyncio
-import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
-import threading
-import time
-from datetime import UTC, datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO))
-
-from app.core.config import WorkerSettings  # noqa: E402
-from app.core.database import make_engine  # noqa: E402
-from app.features.conversations.models import Conversation  # noqa: E402
-from app.features.operations import sandbox  # noqa: E402
-from app.features.operations.models import Sandbox, Worker  # noqa: E402
+from app.core.config import WorkerSettings
+from app.core.database import make_engine
+from app.features.conversations.models import Workspace
+from app.features.conversations.service import create_conversation, delete_workspace
+from app.features.operations import sandbox, service
+from app.features.operations.models import Operation, Worker
 
 
-def make_settings(database_url: str, work_root: Path) -> WorkerSettings:
-    return WorkerSettings(
-        _env_file=None,
-        database_url=database_url,
-        s3_bucket="testing",
-        s3_access_key_id="testing",
-        s3_secret_access_key="testing",
-        s3_endpoint_url="http://127.0.0.1:9",
-        work_root=work_root,
-        transfer_hosts=set(),
-        worker_stale_seconds=60,
-    )
+async def until(check, seconds=90):
+    async with asyncio.timeout(seconds):
+        while not (result := await check()):
+            await asyncio.sleep(0.15)
+        return result
 
 
-def spec(code: str) -> dict:
-    return {
-        "language": "python",
-        "code": code,
-        "timeout_seconds": 15,
-        "max_file_bytes": 1_000_000,
-        "max_saved_bytes": 5_000_000,
-        "max_saved_files": 100,
-        "max_output_bytes": 65_536,
-    }
-
-
-def docker(*args: str) -> str:
-    result = subprocess.run(
-        ["docker", *args], check=True, capture_output=True, text=True
-    )
-    return result.stdout.strip()
-
-
-def container_id(name: str) -> str:
-    return docker("inspect", "--format", "{{.Id}}", name)
-
-
-def mounts(name: str) -> dict[str, dict]:
-    return {
-        item["Destination"]: item
-        for item in json.loads(docker("inspect", "--format", "{{json .Mounts}}", name))
-    }
-
-
-def container_exists(name: str) -> bool:
-    result = subprocess.run(
-        ["docker", "inspect", name], capture_output=True, text=True
-    )
-    return result.returncode == 0
-
-
-def smoke_name_conflict(settings: WorkerSettings) -> None:
-    conversation = uuid4()
-    first = sandbox.ensure(uuid4(), conversation, settings)
-    try:
-        assert sandbox.is_running(first.name), "first container did not start"
-        first_id = container_id(first.name)
-        docker("stop", "--time=1", first.name)
-        assert container_exists(first.name) and not sandbox.is_running(first.name)
-        second = sandbox.ensure(uuid4(), conversation, settings)
-        assert sandbox.is_running(second.name), "replacement container did not start"
-        second_id = container_id(second.name)
-        assert second_id != first_id, "a new container should replace the stopped one"
-        result = sandbox.submit(second, uuid4(), spec("print('recreated')"), 30)
-        assert result["reason"] is None and result["stdout"] == "recreated\n", result
-    finally:
-        sandbox.stop(first.name)
-    assert not container_exists(first.name)
-    print("PASS item 1: stopped container replaced without a name conflict")
-
-
-def smoke_read_only_input(settings: WorkerSettings) -> None:
-    conversation = uuid4()
-    container = sandbox.ensure(uuid4(), conversation, settings)
-    try:
-        info = mounts(container.name)
-        assert info["/nivrit-input"]["RW"] is False, info["/nivrit-input"]
-        assert info["/nivrit-output"]["RW"] is True, info["/nivrit-output"]
-        operation = uuid4()
-        result = sandbox.submit(
-            container,
-            operation,
-            spec("from pathlib import Path\nPath('/workspace/out.txt').write_text('ok')"),
-            30,
-        )
-        assert result["reason"] is None, result
-        assert not (container.input / f"job-{operation}.json").exists()
-        assert not (container.output / f"outcome-{operation}.json").exists()
-    finally:
-        sandbox.stop(container.name)
-    print("PASS item 4: /nivrit-input is read-only and job files are removed host-side")
-
-
-class StubS3(BaseHTTPRequestHandler):
-    body = (
-        b'<?xml version="1.0" encoding="UTF-8"?>'
-        b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        b"<Name>testing</Name><Prefix>conversations/</Prefix>"
-        b"<KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>"
-        b"</ListBucketResult>"
-    )
-
-    def do_GET(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "application/xml")
-        self.send_header("Content-Length", str(len(self.body)))
-        self.end_headers()
-        self.wfile.write(self.body)
-
-    def log_message(self, *args) -> None:
-        pass
-
-
-async def wait_for(predicate, timeout: float, message: str) -> None:
-    until = time.monotonic() + timeout
-    while time.monotonic() < until:
-        if await predicate():
-            return
-        await asyncio.sleep(0.25)
-    raise AssertionError(message)
-
-
-async def smoke_worker_restart(
-    settings: WorkerSettings, database_url: str, directory: Path
-) -> None:
+async def smoke():
+    settings = WorkerSettings()
+    assert settings.database_url.get_secret_value() == os.environ["NIVRITCORE_TEST_DATABASE_URL"]
+    assert settings.per_worker_slots == settings.total_worker_slots == 2
+    assert not settings.s3_bucket
+    root = settings.work_root
+    host = UUID((root / "host-id").read_text().strip())
     engine = make_engine(settings)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    old_worker, stale_worker = uuid4(), uuid4()
-    orphan_conversation, stale_conversation, sweep_conversation = uuid4(), uuid4(), uuid4()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), StubS3)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    log_path = directory / "worker.log"
-    log = log_path.open("w")
-    environment = os.environ | {
-        "DATABASE_URL": database_url,
-        "S3_BUCKET": "testing",
-        "S3_ACCESS_KEY_ID": "testing",
-        "S3_SECRET_ACCESS_KEY": "testing",
-        "S3_ENDPOINT_URL": f"http://127.0.0.1:{server.server_address[1]}",
-        "S3_REGION": "auto",
-        "WORK_ROOT": str(settings.work_root),
-        "TRANSFER_HOSTS": "[]",
-        "WORKER_HEARTBEAT_SECONDS": "2",
-    }
-    process = None
+    app = "smoke"
+
+    async def create(user):
+        async with sessions() as session:
+            return await create_conversation(session, settings, app, user)
+
+    async def submit(conversation, kind="run", **payload):
+        if kind == "run":
+            payload["language"] = "python"
+        async with sessions() as session:
+            return await service.submit(session, settings, app, conversation.id, str(uuid4()), kind, payload)
+
+    async def wait(operation, reason=None):
+        async def outcome():
+            async with sessions() as session:
+                op = await session.get(Operation, operation.id)
+                return op.result if op.status not in service.ACTIVE else None
+        result = await until(outcome)
+        assert result["reason"] == reason, result
+        if operation.kind == "run":
+            assert "files" not in result
+        return result
+
+    async def registered():
+        async with sessions() as session:
+            return await session.scalar(select(Worker.id).where(Worker.host_id == host))
+
+    def containers():
+        return sandbox.docker("ps", "-a", "--filter", f"label={sandbox.HOST_LABEL}={host}",
+                              "--format", "{{.Names}}").stdout.decode().splitlines()
+
+    async def erase(workspace_id):
+        async with sessions() as session:
+            await delete_workspace(session, app, workspace_id)
+
+        async def removed():
+            async with sessions() as session:
+                return await session.get(Workspace, workspace_id) is None
+        await until(removed)
+        assert not (root / "workspaces" / str(workspace_id)).exists()
+
+    def start():
+        return subprocess.Popen([sys.executable, "-m", "app.worker"])
+
+    assert not await registered()
+    worker = start()
     try:
-        async with sessions.begin() as session:
-            session.add_all(
-                [
-                    Conversation(id=orphan_conversation, application_id="smoke"),
-                    Conversation(id=stale_conversation, application_id="smoke"),
-                    Conversation(id=sweep_conversation, application_id="smoke"),
-                ]
-            )
-        orphan_container = sandbox.ensure(
-            uuid4(), orphan_conversation, settings
-        )
-        stale_container = sandbox.ensure(
-            uuid4(), stale_conversation, settings
-        )
-        async with sessions.begin() as session:
-            now = datetime.now(UTC)
-            session.add_all(
-                [
-                    Worker(
-                        id=old_worker, hostname="old", started_at=now, heartbeat_at=now,
-                        capacity=1, tools={},
-                    ),
-                    Worker(
-                        id=stale_worker, hostname="stale",
-                        started_at=now - timedelta(hours=2),
-                        heartbeat_at=now - timedelta(hours=1), capacity=1, tools={},
-                    ),
-                ]
-            )
-            await session.flush()
-            session.add_all(
-                [
-                    Sandbox(
-                        conversation_id=orphan_conversation, worker_id=old_worker,
-                        container_name=orphan_container.name, state="idle",
-                    ),
-                    Sandbox(
-                        conversation_id=stale_conversation, worker_id=stale_worker,
-                        container_name=stale_container.name, state="idle",
-                    ),
-                ]
-            )
-        async with sessions.begin() as session:
-            await session.execute(
-                delete(Worker).where(Worker.id == old_worker)
-            )
-        assert container_exists(orphan_container.name)
-        assert container_exists(stale_container.name)
+        original = await until(registered)
+        one = await create("one")
+        two = await create("one")
+        other = await create("two")
+        assert one.workspace_id == two.workspace_id != other.workspace_id
+        folder = root / "workspaces" / str(one.workspace_id)
+        await wait(await submit(one, "write", path="shared/note", scope="workspace", text="hello"))
+        assert (await wait(await submit(two, "read", path="shared/note", scope="workspace")))["text"] == "hello"
+        await wait(await submit(other, "read", path="shared/note", scope="workspace"), "file_not_found")
+        assert not containers()
+        await wait(await submit(one, code=f"""
+import os
+assert os.getcwd() == '/workspace/conversations/{one.id}'
+assert os.getuid() == 65532 and not os.access('/nivrit-input', os.R_OK)
+assert not os.access('/nivrit-output', os.W_OK)
+assert Path('../../shared/note').read_text() == 'hello'
+Path('saved').write_text('yes')
+raise ValueError()
+"""), "code_error")
+        warm, = containers()
+        await wait(await submit(two, code="open('other', 'w').write('preserved')"))
+        assert containers() == [warm]
+        sandbox.remove(warm)
+        assert (await wait(await submit(one, "read", path="saved")))["text"] == "yes"
+        assert not containers()
+        slow = await submit(one, code="import time; open('marker','w').write('started'); time.sleep(60)")
 
-        process = subprocess.Popen(
-            [sys.executable, "-m", "app.worker"],
-            cwd=REPO, env=environment, stdout=log, stderr=subprocess.STDOUT,
-        )
+        async def started():
+            return (folder / "conversations" / str(one.id) / "marker").exists()
+        await until(started)
+        fast = await submit(two, code="print('independent')")
+        assert (await wait(fast))["stdout"].strip() == "independent"
+        async with sessions() as session:
+            assert (await session.get(Operation, slow.id)).status == "running"
+        await wait(slow, "time_limit")
+        assert (await wait(await submit(one, "read", path="marker")))["text"] == "started"
+        worker.terminate()
+        assert await asyncio.to_thread(worker.wait, 90) == 0
+        assert not containers()
+        try:
+            await create("one")
+        except service.ServiceError as exc:
+            assert exc.code == "workspace_unavailable"
+        else:
+            raise AssertionError("An offline workspace was reassigned")
+        worker = start()
+        assert await until(registered) != original
+        assert (await create("one")).workspace_id == one.workspace_id
+        await wait(await submit(one, code="assert open('saved').read() == 'yes'"))
+        # Crash with a command in flight. The replacement must remove its
+        # container and report interruption without replaying the command.
+        old_registration = await registered()
+        interrupted = await submit(one, code="import time; open('attempts','a').write('x'); time.sleep(60)")
+        attempts = folder / "conversations" / str(one.id) / "attempts"
 
-        async def new_worker_registered() -> bool:
-            async with sessions() as session:
-                return await session.scalar(
-                    select(Worker.id).where(
-                        Worker.id.not_in([old_worker, stale_worker])
-                    )
-                ) is not None
+        async def in_flight():
+            return attempts.exists() and attempts.read_text() == "x"
 
-        await wait_for(new_worker_registered, 120, "worker did not register")
+        await until(in_flight)
+        worker.kill()
+        await asyncio.to_thread(worker.wait)
+        worker = start()
 
-        async def startup_done() -> bool:
-            if container_exists(orphan_container.name):
-                return False
-            if container_exists(stale_container.name):
-                return False
-            async with sessions() as session:
-                rows = (
-                    await session.scalars(
-                        select(Sandbox).where(
-                            Sandbox.conversation_id.in_(
-                                [orphan_conversation, stale_conversation]
-                            )
-                        )
-                    )
-                ).all()
-            return not rows
+        async def restarted():
+            registration = await registered()
+            return registration and registration != old_registration
 
-        await wait_for(startup_done, 60, "startup did not stop dead-worker containers")
-        print("PASS item 2 startup: deleted-worker and stale-worker containers are gone")
-
-        sweep_container = sandbox.ensure(
-            uuid4(), sweep_conversation, settings
-        )
-        sweep_worker = uuid4()
-        async with sessions.begin() as session:
-            now = datetime.now(UTC)
-            session.add(
-                Worker(
-                    id=sweep_worker, hostname="sweep", started_at=now - timedelta(hours=2),
-                    heartbeat_at=now - timedelta(hours=1), capacity=1, tools={},
-                )
-            )
-            await session.flush()
-            session.add(
-                Sandbox(
-                    conversation_id=sweep_conversation, worker_id=sweep_worker,
-                    container_name=sweep_container.name, state="idle",
-                )
-            )
-
-        async def sweep_done() -> bool:
-            if container_exists(sweep_container.name):
-                return False
-            async with sessions() as session:
-                row = await session.get(Sandbox, sweep_conversation)
-            return row is None
-
-        await wait_for(sweep_done, 30, "sweep did not stop the dead-worker container")
-        print("PASS item 2 sweep: dead-worker container and row removed")
+        await until(restarted)
+        await wait(interrupted, "interrupted")
+        assert attempts.read_text() == "x" and not containers()
+        async with sessions() as session:
+            await wait(await service.delete_conversation(session, app, one.id))
+        assert not (folder / "conversations" / str(one.id)).exists()
+        assert (folder / "shared/note").read_text() == "hello"
+        await wait(await submit(two, code="assert open('other').read() == 'preserved'"))
+        await wait(await submit(other, code="""
+import os
+assert not Path('/workspace/shared/note').exists()
+try:
+    for i in range(4):
+        with open(str(i), 'wb') as f:
+            for j in range(150):
+                f.write(b'a' * 1000000)
+except OSError as exc:
+    import errno
+    assert exc.errno in (errno.EDQUOT, errno.ENOSPC), exc
+else:
+    raise AssertionError('quota not enforced')
+"""))
+        usage = (await wait(await submit(other, "usage")))["usage"]
+        assert 400_000_000 < usage["bytes_used"] <= usage["bytes_limit"]
+        assert 0 < usage["inodes_used"] < usage["inodes_limit"]
+        await wait(await submit(two, "write", path="independent", text="ok"))
+        await erase(other.workspace_id)
+        await erase(one.workspace_id)
+        assert not containers()
+        print("Workspace integration passed")
     finally:
-        if process is not None:
-            process.terminate()
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        log.close()
-        server.shutdown()
-        server.server_close()
-        for conversation in (orphan_conversation, stale_conversation, sweep_conversation):
-            sandbox.stop(sandbox.container_name(conversation))
-        async with sessions.begin() as session:
-            await session.execute(
-                delete(Conversation).where(
-                    Conversation.id.in_(
-                        [orphan_conversation, stale_conversation, sweep_conversation]
-                    )
-                )
-            )
+        if worker.poll() is None:
+            worker.terminate()
+            await asyncio.to_thread(worker.wait, 90)
+        sandbox.reconcile(settings, host)
         await engine.dispose()
-    if process.returncode not in (0, -15):
-        print(log_path.read_text())
-        raise AssertionError(f"worker exited with {process.returncode}")
-
-
-async def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--database-url", default=os.environ.get("NIVRITCORE_TEST_DATABASE_URL")
-    )
-    args = parser.parse_args()
-    if not args.database_url:
-        parser.error("--database-url or NIVRITCORE_TEST_DATABASE_URL is required")
-    migrations = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=REPO, env=os.environ | {"DATABASE_URL": args.database_url},
-        capture_output=True, text=True,
-    )
-    if migrations.returncode:
-        raise SystemExit(migrations.stdout + migrations.stderr)
-    directory = Path(tempfile.mkdtemp(prefix="sandbox-smoke-"))
-    try:
-        settings = make_settings(args.database_url, directory / "work")
-        settings.work_root.mkdir(parents=True, mode=0o700)
-        smoke_name_conflict(settings)
-        smoke_read_only_input(settings)
-        await smoke_worker_restart(settings, args.database_url, directory)
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
-        if directory.exists():
-            subprocess.run(
-                [
-                    "docker", "run", "--rm", "--entrypoint", "/bin/sh",
-                    "--mount", f"type=bind,source={directory},target=/cleanup",
-                    "nivritcore-sandbox:local", "-c", "rm -rf /cleanup/*",
-                ],
-                capture_output=True,
-            )
-    print("Sandbox smoke checks passed")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(smoke())

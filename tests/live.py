@@ -102,7 +102,8 @@ class API:
 def verify_files(api, conversation):
     created = api.run(conversation, (FIXTURES / "render_fixtures.py").read_text())
     expected = {"sample." + suffix for suffix in ("txt", "py", "pdf", "docx", "xlsx", "pptx", "png", "mp4")}
-    created_files = {file["path"]: file for file in created["result"]["files"]["created"]}
+    assert "files" not in created["result"]
+    created_files = {file["path"]: file for file in api.request("GET", conversation + "/files")}
     assert set(created_files) == expected
     assert all({"url", "bucket", "key"}.isdisjoint(file) for file in created_files.values())
     assert api.read_object(api.get(conversation, "sample.png")).startswith(b"\x89PNG")
@@ -132,7 +133,8 @@ def verify_files(api, conversation):
         f"Saved folder is {saved_bytes} bytes, over {MAX_SAVED_BYTES} bytes"
     )
     edited = api.run(conversation, (FIXTURES / "edit_fixtures.py").read_text())
-    edited_files = {file["path"]: file for file in edited["result"]["files"]["changed"]}
+    assert "files" not in edited["result"]
+    edited_files = {file["path"]: file for file in api.request("GET", conversation + "/files")}
     assert set(edited_files) == expected
     for name, signature in (
         ("sample.txt", b"Edited text"), ("sample.py", b"print(43)"), ("sample.pdf", b"%PDF"),
@@ -155,7 +157,7 @@ def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
     completed = api.wait(conversation, initial)
     retry = api.submit(conversation, "run", payload, key)
     assert retry["id"] == completed["id"] and retry["status"] == "succeeded"
-    assert {"url", "bucket", "key"}.isdisjoint(completed["result"]["files"]["created"][0])
+    assert "files" not in completed["result"]
     assert api.read(conversation, "count.txt") == b"1"
     api.request(
         "POST", conversation + "/runs", {"language": "python", "code": "print('different')"},
@@ -170,7 +172,8 @@ def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
         "code": "import fs from 'node:fs'; if (fs.readFileSync('ordered.txt', 'utf8') !== 'first') process.exit(1);",
     })
     if capacity:
-        other = "/api/v1/conversations/" + api.request("POST", "/api/v1/conversations", expect=201)["id"]
+        created = api.request("POST", "/api/v1/conversations", {"user_id": str(uuid4())}, expect=201)
+        other = "/api/v1/conversations/" + created["id"]
         try:
             busy = api.request(
                 "POST", other + "/runs", {"language": "python", "code": "pass"},
@@ -178,7 +181,7 @@ def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
             )
             assert busy["error"]["code"] == "busy"
         finally:
-            api.wait(other, api.request("DELETE", other, expect=(200, 202)))
+            api.request("DELETE", "/api/v1/workspaces/" + created["workspace_id"], expect=202)
     api.wait(conversation, first)
     api.wait(conversation, second)
     if long_run:
@@ -218,7 +221,7 @@ def verify_links(api, conversation, download):
     removed = api.wait(conversation, api.submit(
         conversation, "file", {"kind": "remove", "path": "direct.txt"},
     ))
-    assert removed["result"]["files"]["deleted"] == ["direct.txt"]
+    assert removed["result"]["reason"] is None
     api.request("GET", conversation + "/file?path=direct.txt", expect=404)
     if download:
         operation = api.submit(conversation, "file", {"kind": "import", "path": "uploaded.txt", "url": download})
@@ -226,7 +229,7 @@ def verify_links(api, conversation, download):
         assert {"url", "bucket", "key"}.isdisjoint(imported["result"]["file"])
         assert api.read(conversation, "uploaded.txt") == b"uploaded\n"
         edited = api.run(conversation, "from pathlib import Path\np=Path('uploaded.txt')\np.write_text(p.read_text().upper())")
-        assert {"url", "bucket", "key"}.isdisjoint(edited["result"]["files"]["changed"][0])
+        assert "files" not in edited["result"]
         assert api.read(conversation, "uploaded.txt") == b"UPLOADED\n"
 
 
@@ -291,7 +294,8 @@ def main():
     api.request("GET", "/health")
     tools = api.request("GET", "/api/v1/runtime")
     assert {"python", "node", "ffmpeg", "pango"} <= tools.keys()
-    conversation = "/api/v1/conversations/" + api.request("POST", "/api/v1/conversations", expect=201)["id"]
+    created = api.request("POST", "/api/v1/conversations", {"user_id": str(uuid4())}, expect=201)
+    conversation = "/api/v1/conversations/" + created["id"]
     print(f"Conversation {conversation.rsplit('/', 1)[1]}", flush=True)
     bucket = None
     try:
@@ -314,6 +318,7 @@ def main():
                     Prefix=f"conversations/{conversation.rsplit('/', 1)[1]}/",
                 )
                 assert not objects.get("Contents")
+            api.request("DELETE", "/api/v1/workspaces/" + created["workspace_id"], expect=202)
     print("Live checks passed")
 
 

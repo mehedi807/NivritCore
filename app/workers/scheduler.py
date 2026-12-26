@@ -1,170 +1,123 @@
 import asyncio
+import logging
+import os
 import time
+from collections import Counter
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
 
-from sqlalchemy import case, func, or_, select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import aliased
 
-from app.core.config import WorkerSettings
-from app.features.conversations.models import Conversation
-from app.features.operations import sandbox
-from app.features.operations.models import Operation, Sandbox, Worker
-from app.features.operations.service import lock_queue
-from app.features.operations.storage import Storage
+from app.features.conversations.models import Conversation, Workspace
+from app.features.operations import jobs
+from app.features.operations.models import Operation, Worker
+from app.features.operations.service import healthy, lock_queue
 from app.workers.executor import handle
-from app.workers.maintenance import (
-    begin_cleanup,
-    clean_objects,
-    expire,
-    heartbeat,
-    sweep_stale_workers,
-)
-from app.workers.sandboxes import cleanup as cleanup_sandboxes
+from app.workers.maintenance import expire, heartbeat, sweep_stale_workers
 
 
-async def claim(
-    sessions: async_sessionmaker, stale_seconds: int, worker_id: UUID
-) -> tuple[Operation, Sandbox | None] | None:
+async def claim(sessions, settings, worker_id):
     async with sessions.begin() as session:
         await lock_queue(session)
+        worker = await session.scalar(select(Worker).where(Worker.id == worker_id, healthy(settings)))
+        if worker is None:
+            return None
         earlier = aliased(Operation)
         prior = select(earlier.id).where(
             earlier.conversation_id == Operation.conversation_id,
-            earlier.id != Operation.id,
-            or_(
-                earlier.status == "running",
-                (earlier.status == "queued") & (earlier.queue_position < Operation.queue_position),
-            ),
+            or_(earlier.status == "running",
+                (earlier.status == "queued") & (earlier.queue_position < Operation.queue_position)),
         ).exists()
-        cutoff = datetime.now(UTC) - timedelta(seconds=stale_seconds)
-        cleaning = select(Conversation.id).where(
-            Conversation.cleaning_at.is_not(None), Conversation.cleaning_at > cutoff
-        )
-        held = select(Sandbox.conversation_id).where(
-            Sandbox.worker_id == worker_id, Sandbox.state == "idle",
-        )
-        reserved = select(Sandbox.conversation_id)
-        operation = await session.scalar(
-            select(Operation)
-            .where(
-                Operation.status == "queued", Operation.available_at <= func.now(), ~prior,
-                Operation.conversation_id.not_in(cleaning),
-                or_(Operation.conversation_id.in_(held), Operation.conversation_id.not_in(reserved)),
-            )
-            .order_by(
-                case((Operation.conversation_id.in_(held), 1), else_=0).desc(),
-                Operation.created_at,
-                Operation.queue_position,
-            )
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
-        if operation is None:
+        running = (await session.execute(
+            select(Operation.worker_id, Conversation.workspace_id, Operation.kind,
+                   Operation.payload.has_key("skill_prefix").label("skill"))
+            .join(Conversation).where(Operation.status == "running")
+        )).all()
+        local = [row for row in running if row.worker_id == worker_id]
+        executions = Counter(row.workspace_id for row in local if row.kind == "run")
+        transfers = sum(row.kind in jobs.TRANSFERS or row.skill for row in local)
+        files = sum(row.kind != "run" and row.kind not in jobs.TRANSFERS for row in local)
+        occupied = {row.workspace_id for row in local}
+        skill = Operation.payload.has_key("skill_prefix")
+        allowed = []
+        if (sum(executions.values()) < worker.capacity
+                and sum(row.kind == "run" for row in running) < settings.total_worker_slots):
+            full = [key for key, count in executions.items() if count >= settings.per_user_slots]
+            installing = [row.workspace_id for row in local if row.skill]
+            can_import = and_(transfers < settings.transfer_slots, Workspace.id.not_in(installing))
+            allowed.append(and_(Operation.kind == "run", Workspace.id.not_in(full), or_(~skill, can_import)))
+        if transfers < settings.transfer_slots:
+            allowed.append(Operation.kind.in_(jobs.TRANSFERS))
+        if files < settings.file_slots:
+            allowed.append(Operation.kind.not_in(("run", *jobs.TRANSFERS)))
+        if not allowed:
             return None
-        conversation = await session.get(Conversation, operation.conversation_id)
-        workspace = await session.get(Sandbox, operation.conversation_id, with_for_update=True)
-        if workspace is None and operation.kind != "purge":
-            capacity = await session.scalar(select(Worker.capacity).where(Worker.id == worker_id))
-            if capacity is None:
-                return None
-            held_rows = list(await session.scalars(
-                select(Sandbox).where(Sandbox.worker_id == worker_id)
-                .order_by(Sandbox.last_used_at, Sandbox.created_at)
-                .with_for_update()
-            ))
-            if len(held_rows) >= capacity:
-                used = select(func.count()).select_from(Sandbox).where(
-                    Sandbox.worker_id == Worker.id,
-                ).correlate(Worker).scalar_subquery()
-                free_worker = await session.scalar(select(Worker.id).where(
-                    Worker.id != worker_id, Worker.heartbeat_at > cutoff, used < Worker.capacity,
-                ).limit(1))
-                if free_worker is not None:
-                    return None
-                if not any(row.state == "dying" for row in held_rows):
-                    oldest = next((row for row in held_rows if row.state == "idle"), None)
-                    if oldest is not None:
-                        oldest.state = "dying"
-                return None
-            workspace = Sandbox(
-                conversation_id=operation.conversation_id,
-                worker_id=worker_id,
-                container_name=sandbox.container_name(operation.conversation_id),
-                files=conversation.files,
-                imported_skill_ids=conversation.imported_skill_ids,
-                uploaded_digests=sorted({info["sha256"] for info in conversation.files.values()}),
-            )
-            session.add(workspace)
-        if workspace is not None:
-            workspace.state = "running"
-            if operation.kind == "get":
-                info = workspace.files.get(operation.payload["path"])
-                if info is not None and info["sha256"] not in workspace.uploaded_digests:
-                    conversation.storage_dirty = True
+        picked = (await session.execute(
+            select(Operation, Workspace).select_from(Operation).join(Conversation).join(Workspace)
+            .where(
+                Workspace.host_id == worker.host_id, Operation.status == "queued",
+                Operation.available_at <= func.now(), ~prior, or_(*allowed),
+                or_(Workspace.state == "active", Workspace.id.not_in(occupied)),
+                or_(Workspace.state != "deleting", Operation.kind == "purge_workspace"),
+            ).order_by(Operation.queue_position).limit(1).with_for_update(of=Operation, skip_locked=True)
+        )).first()
+        if picked is None:
+            return None
+        operation, workspace = picked
         operation.status = "running"
         operation.started_at = datetime.now(UTC)
         operation.worker_id = worker_id
+        if operation.kind == "get":
+            # Record before upload so a crash cannot orphan an object.
+            operation.export_until = operation.started_at + timedelta(days=settings.export_retention_days)
         return operation, workspace
 
 
-async def schedule(
-    sessions: async_sessionmaker, settings: WorkerSettings, storage: Storage,
-    worker_id: UUID, tools: dict,
-):
-    tasks: set[asyncio.Task] = set()
-    cleanup = None
-    sandbox_cleanup = None
-    next_heartbeat = 0.0
-    next_expiry = 0.0
-    next_cleanup = 0.0
-    next_sandboxes = 0.0
+async def schedule(sessions, settings, storage, worker_id, pool, stopping):
+    tasks = set()
+    maintenance = None
+    next_heartbeat = next_cleanup = next_expiry = 0
     try:
-        while True:
+        while not stopping.is_set():
             clock = time.monotonic()
             if clock >= next_heartbeat:
-                await heartbeat(sessions, worker_id, settings.per_worker_slots, tools)
+                stats = os.statvfs(settings.work_root / "workspaces")
+                free = stats.f_bavail * stats.f_frsize
+                logging.info("storage_available bytes=%s inodes=%s", free, stats.f_favail)
+                if stats.f_favail < settings.max_saved_files:
+                    free = 0
+                await heartbeat(sessions, worker_id, free)
                 await sweep_stale_workers(sessions, settings.worker_stale_seconds)
                 next_heartbeat = clock + settings.worker_heartbeat_seconds
-            if clock >= next_expiry:
-                await expire(sessions, settings.retention_days)
-                next_expiry = clock + 30
-            if sandbox_cleanup is not None and sandbox_cleanup.done():
-                sandbox_cleanup.result()
-                sandbox_cleanup = None
-            if sandbox_cleanup is None and clock >= next_sandboxes:
-                sandbox_cleanup = asyncio.create_task(cleanup_sandboxes(sessions, settings, storage, worker_id))
-                next_sandboxes = clock + 5
             for task in tuple(tasks):
                 if task.done():
                     tasks.remove(task)
                     task.result()
-            if cleanup is not None and cleanup.done():
-                cleanup.result()
-                cleanup = None
-            while len(tasks) < settings.per_worker_slots:
-                picked = await claim(sessions, settings.worker_stale_seconds, worker_id)
+            if maintenance and maintenance.done():
+                maintenance.result()
+                maintenance = None
+            if clock >= next_cleanup:
+                tasks.add(asyncio.create_task(asyncio.to_thread(pool.cleanup)))
+                next_cleanup = clock + 5
+            if maintenance is None and clock >= next_expiry:
+                maintenance = asyncio.create_task(expire(sessions, settings, storage, pool.host_id))
+                next_expiry = clock + 30
+            while not stopping.is_set():
+                picked = await claim(sessions, settings, worker_id)
                 if picked is None:
                     break
-                operation, workspace = picked
-                tasks.add(asyncio.create_task(handle(sessions, settings, storage, operation, workspace)))
-            if cleanup is None and clock >= next_cleanup:
-                candidate = await begin_cleanup(sessions, settings.worker_stale_seconds)
-                if candidate is not None:
-                    cleaning_conversation, files = candidate
-                    cleanup = asyncio.create_task(
-                        clean_objects(sessions, storage, cleaning_conversation, files)
-                    )
-                next_cleanup = clock + 5
-            await asyncio.sleep(0.10)
+                tasks.add(asyncio.create_task(handle(sessions, settings, storage, pool, *picked)))
+            await asyncio.sleep(0.1)
     finally:
-        pending = list(tasks)
-        if cleanup is not None:
-            pending.append(cleanup)
-        if sandbox_cleanup is not None:
-            pending.append(sandbox_cleanup)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        if maintenance:
+            tasks.add(maintenance)
+        if stopping.is_set():
+            await heartbeat(sessions, worker_id, 0, draining=True)
+            while tasks:
+                done, tasks = await asyncio.wait(tasks, timeout=settings.worker_heartbeat_seconds)
+                for task in done:
+                    task.result()
+                await heartbeat(sessions, worker_id, 0, draining=True)
+        elif tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.to_thread(pool.cleanup, drain=True)

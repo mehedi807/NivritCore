@@ -1,105 +1,150 @@
 import asyncio
+import errno
 import logging
 import time
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
 
-from sqlalchemy import delete, update
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from botocore.exceptions import BotoCoreError, ClientError
+from sqlalchemy import delete, select, update
 
-from app.core.config import WorkerSettings
-from app.features.conversations.models import Conversation
+from app.features.conversations.models import Conversation, Workspace
 from app.features.operations import jobs, sandbox
-from app.features.operations.models import Operation, Sandbox
+from app.features.operations.models import Operation
 from app.features.operations.service import lock_queue
-from app.features.operations.storage import Storage
+from app.features.operations.storage import export_key
+from app.features.operations.transfers import TransferError
 from app.features.operations.waits import notify_operations
-from app.workers import sandboxes
+from app.workers.workspaces import FileError, LocalWorkspace
 
 logger = logging.getLogger("nivritcore.worker")
 
 
-async def finish(
-    sessions: async_sessionmaker, operation: Operation, result: dict, files: dict,
-    worker_id: UUID | None = None,
-) -> None:
-    imported_skill_id = result.pop("imported_skill_id", None)
-    owner = worker_id if worker_id is not None else operation.worker_id
+async def finish(sessions, operation, result):
     async with sessions.begin() as session:
         await lock_queue(session)
         now = datetime.now(UTC)
-        owned = (
-            Operation.id == operation.id,
-            Operation.status == "running",
-            Operation.worker_id == owner,
-        )
-        retry_purge = operation.kind == "purge" and result["reason"] is not None
-        if retry_purge:
-            values = {"status": "queued", "started_at": None, "worker_id": None,
-                      "available_at": now + timedelta(seconds=30)}
+        retry = operation.kind in jobs.PURGES and result["reason"] is not None
+        if retry:
+            values = dict(status="queued", started_at=None, worker_id=None,
+                          available_at=now + timedelta(seconds=30))
         else:
-            values = {"status": "succeeded" if result["reason"] is None else "failed",
-                      "result": result, "payload": {}, "finished_at": now, "worker_id": None}
-        updated = await session.scalar(update(Operation).where(*owned).values(**values).returning(Operation.id))
+            values = dict(status="succeeded" if result["reason"] is None else "failed",
+                          result=result, payload={}, finished_at=now, worker_id=None)
+        if operation.kind == "get" and result["reason"] in (
+            "file_not_found", "invalid_path", "size_limit", "export_unavailable",
+        ):
+            values["export_until"] = None
+        updated = await session.scalar(
+            update(Operation).where(
+                Operation.id == operation.id, Operation.status == "running",
+                Operation.worker_id == operation.worker_id,
+            ).values(**values).returning(Operation.id)
+        )
         if updated is None:
             logger.warning("lost_ownership id=%s", operation.id)
             return
-        conversation = await session.get(Conversation, operation.conversation_id, with_for_update=True)
-        workspace = await session.get(Sandbox, operation.conversation_id, with_for_update=True)
-        conversation.last_used_at = now
-        if operation.kind == "purge" and not retry_purge:
-            conversation.files = {}
-            conversation.imported_skill_ids = []
-            conversation.storage_dirty = False
-            if workspace is not None:
-                await session.delete(workspace)
-            await session.execute(delete(Operation).where(
-                Operation.conversation_id == conversation.id, Operation.id != operation.id,
+        if retry:
+            return
+        if operation.kind == "purge_workspace":
+            workspace_id = select(Conversation.workspace_id).where(
+                Conversation.id == operation.conversation_id
+            ).scalar_subquery()
+            await session.execute(delete(Workspace).where(
+                Workspace.id == workspace_id, Workspace.state == "deleting",
             ))
-        elif workspace is not None and workspace.worker_id == owner:
-            if operation.kind in jobs.MUTATING and result["reason"] in (None, "code_error"):
-                workspace.files = files
-                workspace.snapshot_id = operation.id
-                if imported_skill_id is not None:
-                    workspace.imported_skill_ids = sorted({*workspace.imported_skill_ids, imported_skill_id})
-            if operation.kind == "get" and result["reason"] is None:
-                digest = result["file"]["sha256"]
-                if digest not in workspace.uploaded_digests:
-                    workspace.uploaded_digests = sorted({*workspace.uploaded_digests, digest})
-                    conversation.storage_dirty = True
-            workspace.state = "idle"
-            workspace.last_used_at = now
-        if not retry_purge:
-            await notify_operations(session, (updated,))
+        elif operation.kind == "purge":
+            await session.execute(delete(Operation).where(
+                Operation.conversation_id == operation.conversation_id, Operation.id != operation.id,
+                Operation.finished_at.is_not(None),
+            ))
+        await notify_operations(session, (updated,))
 
 
-def process_job(
-    settings: WorkerSettings, storage: Storage, operation: Operation, workspace: Sandbox | None,
-) -> tuple[dict, dict]:
-    if operation.kind == "purge" and workspace is not None:
-        sandbox.stop(sandboxes.handle(settings, workspace))
-    return jobs.execute(
-        settings, storage, operation.conversation_id, operation.id,
-        operation.kind, operation.payload, workspace.files if workspace is not None else {},
-        operation.worker_id, workspace.snapshot_id if workspace is not None else None,
-        set(workspace.uploaded_digests) if workspace is not None else set(),
-        workspace.imported_skill_ids if workspace is not None else (),
-    )
+async def purge(sessions, storage, pool, local, operation):
+    entire = operation.kind == "purge_workspace"
+    if entire:
+        await asyncio.to_thread(pool.cleanup, workspace_id=local.workspace.id)
+    await asyncio.to_thread(local.purge, None if entire else operation.conversation_id)
+    condition = (Conversation.workspace_id == local.workspace.id if entire
+                 else Conversation.id == operation.conversation_id)
+    async with sessions() as session:
+        exports = (await session.execute(
+            select(Operation.conversation_id, Operation.id).join(Conversation)
+            .where(condition, Operation.export_until.is_not(None))
+        )).all()
+    for conversation_id, op_id in exports:
+        await asyncio.to_thread(storage.remove, export_key(conversation_id, op_id))
+    return {"reason": None}
 
 
-async def handle(
-    sessions: async_sessionmaker, settings: WorkerSettings, storage: Storage,
-    operation: Operation, workspace: Sandbox | None,
-) -> None:
+async def process(sessions, settings, storage, pool, operation, workspace):
+    local = LocalWorkspace(settings, workspace)
+    if operation.kind in jobs.PURGES:
+        return await purge(sessions, storage, pool, local, operation)
+    conversation = None if operation.kind == "usage" else operation.conversation_id
+    if workspace.state == "pending":
+        def allocate():
+            with local.open(None):
+                pass
+
+        await asyncio.to_thread(allocate)
+        async with sessions.begin() as session:
+            activated = await session.scalar(update(Workspace).where(
+                Workspace.id == workspace.id, Workspace.state == "pending",
+            ).values(state="active").returning(Workspace.id))
+        if not activated:
+            return {"reason": "workspace_deleted"}
+        workspace.state = "active"
+
+    def execute():
+        with local.open(conversation) as (root, usage):
+            if operation.kind == "usage":
+                return {"reason": None, "usage": usage}
+            if operation.kind == "run":
+                if "skill_prefix" in operation.payload:
+                    try:
+                        jobs.install_skill(settings, storage, root, operation.payload)
+                    except (OSError, ValueError, BotoCoreError, ClientError):
+                        raise FileError("skill_import_error", "Could not install the skill") from None
+                return pool.run(local, operation)
+            return jobs.file_job(settings, storage, root, operation)
+
+    return await asyncio.to_thread(execute)
+
+
+async def handle(sessions, settings, storage, pool, operation, workspace):
     started = time.monotonic()
     try:
-        result, files = await asyncio.to_thread(process_job, settings, storage, operation, workspace)
+        result = await process(sessions, settings, storage, pool, operation, workspace)
+    except FileError as exc:
+        result = {"reason": exc.code, "message": str(exc)}
+    except TransferError as exc:
+        result = {"reason": "transfer_error", "message": str(exc)}
+    except FileNotFoundError:
+        result = {"reason": "file_not_found"}
+    except (NotADirectoryError, IsADirectoryError, FileExistsError):
+        result = {"reason": "invalid_path"}
+    except ValueError:
+        result = {"reason": "size_limit"}
+    except sandbox.SandboxError:
+        result = {"reason": "sandbox_error"}
+    except OSError as exc:
+        if exc.errno in (errno.EDQUOT, errno.ENOSPC):
+            logger.warning("quota_or_disk_full workspace=%s errno=%s", workspace.id, exc.errno)
+            result = {"reason": "size_limit"}
+        elif exc.errno == errno.ELOOP:
+            result = {"reason": "invalid_path"}
+        else:
+            logger.error("workspace_io_error workspace=%s errno=%s", workspace.id, exc.errno)
+            result = {"reason": "storage_error"}
+    except (BotoCoreError, ClientError):
+        result = {"reason": "storage_error"}
     except Exception as exc:
         logger.error("operation_execution_failed type=%s", type(exc).__name__)
-        result, files = {"reason": "internal_error"}, workspace.files if workspace is not None else {}
+        result = {"reason": "internal_error"}
     result.setdefault("duration_ms", round((time.monotonic() - started) * 1000))
     result.setdefault("peak_memory_bytes", None)
-    await finish(sessions, operation, result, files)
+    await finish(sessions, operation, result)
     logger.info(
         "operation_complete id=%s kind=%s status=%s duration_ms=%s peak_memory_bytes=%s",
         operation.id, operation.kind, result["reason"] or "succeeded",

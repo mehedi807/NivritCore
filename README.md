@@ -7,20 +7,20 @@
 
 A self-hosted code execution service for AI applications. It runs Python, JavaScript, and Bash in gVisor containers and exposes an HTTP API for submitting code, fetching results, and transferring files.
 
-Each conversation has a workspace at `/workspace`. Its files remain local while the sandbox is active and are saved to S3-compatible storage when it closes normally. Each run starts a fresh process.
+Each application user has a persistent SSD workspace on an assigned worker. Each run starts a fresh process in `/workspace/conversations/<conversation-uuid>`. The user's other conversations, projects, skills and shared files are accessible under `/workspace`.
 
 - Runs code under gVisor with no network access
-- Persists per-conversation files in S3-compatible storage
+- Enforces disk and inode limits with Linux project quotas
 - Durable PostgreSQL queue with idempotent runs and multiple workers
 - REST API plus LLM tool definitions from `GET /api/v1/tools`
 
 ## Quick start
 
-Use a dedicated Linux host with Docker Engine, Docker Compose, and gVisor registered as the `runsc` runtime. You'll also need an S3-compatible bucket and a PostgreSQL database. [gVisor setup](https://gvisor.dev/docs/user_guide/quick_start/docker/) · [Host and storage configuration](deploy/README.md#configuration)
+Use a dedicated Linux host with Docker Engine, Docker Compose, and gVisor registered as the `runsc` runtime. Provision a quota-enabled SSD and a fresh PostgreSQL database before first use. Preserve the previous database and object storage separately. R2 is optional for exports and skill imports. [gVisor setup](https://gvisor.dev/docs/user_guide/quick_start/docker/) · [Host and storage configuration](deploy/README.md#configuration)
 
 ```sh
 cp .env.example .env
-# Set DATABASE_URL, GATEWAY_TOKENS, and the S3_* settings in .env
+# Set DATABASE_URL, GATEWAY_TOKENS, in .env and provision WORK_ROOT per the deployment guide
 # Generate secrets with: python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 
 docker compose -f docker-compose.migrate.yml run --rm migrate
@@ -32,7 +32,7 @@ curl -fsS http://127.0.0.1:8000/health
 
 ## Run a program
 
-Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway token. Create a conversation with `POST /api/v1/conversations`, then send the request below to `POST /api/v1/conversations/{id}/runs` with a unique `Idempotency-Key` header.
+Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway token. Create a conversation with `POST /api/v1/conversations` and `{"user_id":"external-user-id"}`, then send the request below to `POST /api/v1/conversations/{id}/runs` with a unique `Idempotency-Key` header.
 
 ```json
 {
@@ -56,12 +56,10 @@ Poll the operation URL returned in `Location`. Once the run succeeds, submit a f
 ## CI and releases
 
 - Unit tests run on pull requests and pushes to `main`.
-- Pushing a `v*` tag builds and publishes `ghcr.io/<owner>/nivritcore-{api,worker}:<tag>` and `:latest`.
-- When sandbox inputs change, push a dedicated tag such as `sandbox-v1.0.0` to publish `ghcr.io/<owner>/nivritcore-sandbox:v1.0.0` and `:latest`. Use a fresh version to avoid overwriting earlier sandbox images.
-- Both workflows build for `linux/amd64` by default.
+- A `v*` release tag builds the sandbox and verifies its digest with gVisor, disposable PostgreSQL and ext4 project quotas on amd64. The workflow publishes matching `nivritcore-api`, `nivritcore-worker` and `nivritcore-sandbox` images to GHCR.
 - To include `linux/arm64` on future releases, set the repository variable `BUILD_ARM64` to `true` under Settings → Secrets and variables → Actions → Variables before pushing the tag.
 - After the first release, make each package public once under Settings → Packages → package → Change visibility. Private packages require a `read:packages` token to pull.
-- Live and sandbox smoke tests are not run in CI because they need gVisor, PostgreSQL, and the full stack.
+- Run the live artifact and benchmark suites on a disposable full stack before deployment.
 
 ## Contributing
 

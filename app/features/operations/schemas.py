@@ -57,46 +57,53 @@ class RunRequest(Input):
         return self
 
 
-class FileWrite(Input):
+Scope = Literal["conversation", "workspace"]
+
+
+class FileInput(Input):
+    scope: Scope = Field(default="conversation", description="Base directory for relative paths")
+
+
+class FileWrite(FileInput):
     kind: Literal["write"]
     path: FilePath
     text: str = Field(max_length=262_144)
 
 
-class FileEdit(Input):
+class FileEdit(FileInput):
     kind: Literal["edit"]
     path: FilePath
     old_text: str = Field(min_length=1, max_length=262_144)
     new_text: str = Field(max_length=262_144)
 
 
-class FileRemove(Input):
+class FileRemove(FileInput):
     kind: Literal["remove"]
     path: FilePath
 
 
-class FileImport(Input):
+class FileImport(FileInput):
     kind: Literal["import"]
     path: FilePath
     url: str = Field(min_length=1, max_length=8192)
 
 
-class FileRead(Input):
+class FileRead(FileInput):
     kind: Literal["read"]
     path: FilePath
 
 
-class FileView(Input):
+class FileView(FileInput):
     kind: Literal["view"]
     path: FilePath
 
 
-class FileGet(Input):
+class FileGet(FileInput):
     kind: Literal["get"]
     path: FilePath
 
 
-class FileList(Input):
+class FileList(FileInput):
     kind: Literal["list"]
 
 
@@ -122,7 +129,7 @@ class OperationResponse(BaseModel):
 class FileMetadata(BaseModel):
     path: str
     size: int
-    sha256: str
+    sha256: str | None = None
 
 
 class FileInfo(FileMetadata):

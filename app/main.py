@@ -39,8 +39,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="NivritCore",
-    description="Run code in isolated containers and manage files by conversation.",
-    version="0.1.0",
+    description="Run code in isolated containers and manage persistent user workspaces.",
+    version="0.6.0",
     lifespan=lifespan,
 )
 app.include_router(conversations_router, prefix="/api/v1")

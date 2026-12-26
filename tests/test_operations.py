@@ -1,14 +1,10 @@
-import hashlib
 import base64
+import hashlib
 import io
-import json
 import os
-import sys
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
@@ -18,8 +14,12 @@ from botocore.stub import ANY, Stubber
 from app.core.config import WorkerSettings
 from app.features.operations import jobs, sandbox, service, transfers
 from app.features.operations.schemas import validate_path
-from app.features.operations.storage import Storage, file_info, validate_manifest
-from test_supervisor import supervisor
+from app.features.operations.storage import Storage, export_key
+from app.features.conversations.models import Workspace
+from app.features.operations.models import Operation
+from app.workers import quotas
+from app.workers.sandboxes import Pool
+from app.workers.workspaces import LocalWorkspace, FileError
 
 
 def settings(**overrides):
@@ -32,219 +32,6 @@ def settings(**overrides):
         "transfer_hosts": {"files.example.org"},
     }
     return WorkerSettings(_env_file=None, **(values | overrides))
-
-
-class MemoryStorage:
-    def __init__(self):
-        self.objects = {}
-
-    def restore(self, conversation_id, info, target):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(self.objects[conversation_id, info["sha256"]])
-
-    def put(self, conversation_id, digest, path):
-        self.objects[conversation_id, digest] = path.read_bytes()
-
-    def prune(self, conversation_id, files):
-        keep = {info["sha256"] for info in files.values()}
-        for address in list(self.objects):
-            if address[0] == conversation_id and address[1] not in keep:
-                del self.objects[address]
-
-
-class OperationTests(unittest.TestCase):
-    def setUp(self):
-        self.settings = settings()
-        self.storage = MemoryStorage()
-        self.conversation_id = uuid4()
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
-        root.chmod(0o755)
-        self.container = sandbox.Sandbox(self.conversation_id, "test", root / "in", root / "out")
-        self.workspace = root / "workspace"
-        self.scratch = root / "tmp"
-        for path in (self.container.input, self.container.output, self.workspace, self.scratch):
-            path.mkdir()
-        self.baseline = None
-        self.snapshot_id = None
-        self.uploaded = set()
-        self.initialized = False
-        self.manifest = {}
-        patches = [
-            patch.object(supervisor, "INPUT", self.container.input),
-            patch.object(supervisor, "OUTPUT", self.container.output),
-            patch.object(supervisor, "WORKSPACE", self.workspace),
-            patch.object(supervisor, "TMP", self.scratch),
-            patch.object(supervisor, "UID", os.getuid()),
-            patch.dict(supervisor.COMMANDS, {"python": [sys.executable, "-"]}),
-            patch.object(sandbox, "ensure", side_effect=self.ensure),
-            patch.object(sandbox, "handle", return_value=self.container),
-            patch.object(sandbox, "is_running", return_value=True),
-            patch.object(sandbox, "submit", side_effect=self.submit),
-        ]
-        for item in patches:
-            item.start()
-            self.addCleanup(item.stop)
-
-    def ensure(self, worker_id, conversation_id, settings, prepare, snapshot_id=None):
-        if not self.initialized:
-            prepare(self.container.input)
-            supervisor.restore(self.container.input / "files")
-            self.initialized = True
-        return self.container
-
-    def submit(self, container, operation_id, spec, timeout):
-        spec = dict(spec, operation_id=str(operation_id))
-        request = container.input / f"job-{operation_id}.json"
-        request.write_text(json.dumps(spec))
-        self.baseline = supervisor.process_job(request, spec, self.baseline)
-        return json.loads((container.output / f"outcome-{operation_id}.json").read_text())
-
-    def job(self, kind, payload):
-        operation_id = uuid4()
-        result, files = jobs.execute(
-            self.settings, self.storage, self.conversation_id, operation_id,
-            kind, payload, self.manifest, snapshot_id=self.snapshot_id,
-            uploaded_digests=self.uploaded,
-        )
-        if kind in jobs.MUTATING and result["reason"] in (None, "code_error"):
-            self.snapshot_id = operation_id
-        if kind == "get" and result["reason"] is None:
-            self.uploaded.add(result["file"]["sha256"])
-        self.manifest = files
-        return result, files
-
-    def test_write_edit_read_list_get_remove_and_purge(self):
-        result, saved = self.job("write", {"path": "docs/file.txt", "text": "hello\r\n"})
-        created = result["file"]
-        self.assertEqual(created, {
-            "path": "docs/file.txt", "size": 7,
-            "sha256": hashlib.sha256(b"hello\r\n").hexdigest(),
-        })
-        self.assertEqual(result["files"]["created"], [created])
-        repeated, _ = self.job("write", {"path": "docs/file.txt", "text": "hello\r\n"})
-        self.assertEqual(repeated["files"]["created"], [])
-        self.assertEqual(repeated["files"]["changed"], [])
-        result, _ = self.job("edit", {"path": "docs/file.txt", "old_text": "hello\r\n", "new_text": "hi\n"})
-        self.assertEqual(result["files"]["changed"], [result["file"]])
-        self.assertEqual(self.job("read", {"path": "docs/file.txt"})[0]["text"], "hi\n")
-        self.assertEqual(self.job("list", {})[0]["files"], [result["file"]])
-        self.assertEqual(self.storage.objects, {})
-        exported, _ = self.job("get", {"path": "docs/file.txt"})
-        digest = result["file"]["sha256"]
-        self.assertEqual(exported["file"], {
-            **result["file"], "bucket": "testing", "key": f"conversations/{self.conversation_id}/{digest}",
-        })
-        self.assertEqual(self.storage.objects[self.conversation_id, digest], b"hi\n")
-        with patch.object(self.storage, "put", wraps=self.storage.put) as put:
-            self.job("get", {"path": "docs/file.txt"})
-            put.assert_not_called()
-        result, empty = self.job("remove", {"path": "docs/file.txt"})
-        self.assertEqual(empty, {})
-        self.assertEqual(result["files"]["deleted"], ["docs/file.txt"])
-        other = uuid4()
-        self.storage.objects[other, "digest"] = b"private"
-        result, _ = self.job("purge", {})
-        self.assertIsNone(result["reason"])
-        self.assertEqual(self.storage.objects, {(other, "digest"): b"private"})
-
-    def test_failed_edit_preserves_manifest(self):
-        _, saved = self.job("write", {"path": "file.txt", "text": "aaa"})
-        result, unchanged = self.job("edit", {"path": "file.txt", "old_text": "aa", "new_text": "b"})
-        self.assertEqual(result["reason"], "edit_conflict")
-        self.assertEqual(saved, unchanged)
-        self.assertNotIn("file", result)
-        self.assertEqual(self.job("read", {"path": "file.txt"})[0]["text"], "aaa")
-
-    def test_skill_is_staged_under_name_and_cached_by_name_and_prefix(self):
-        prefix = f"skills/{uuid4()}/{uuid4()}/"
-        def stage(settings, requested_prefix, name, target, before):
-            self.assertEqual((requested_prefix, name), (prefix, "pdf"))
-            (target / "scripts").mkdir(parents=True)
-            (target / "SKILL.md").write_text("skill")
-            (target / "scripts" / "extract.py").write_text("data")
-
-        payload = {"language": "python", "code": "pass", "skill_name": "pdf", "skill_prefix": prefix}
-        with patch.object(self.storage, "stage_skill", side_effect=stage, create=True) as download:
-            result, files = self.job("run", payload)
-            self.assertIsNone(result["reason"], result)
-            self.assertIn(".skills/pdf/scripts/extract.py", files)
-            identity = result["imported_skill_id"]
-            self.assertEqual(identity, f"pdf:{prefix}")
-            result, _ = jobs.execute(
-                self.settings, self.storage, self.conversation_id, uuid4(), "run", payload, files,
-                snapshot_id=self.snapshot_id, imported_skill_ids=[identity],
-            )
-            self.assertIsNone(result["reason"], result)
-            download.assert_called_once()
-
-    def test_import_is_local(self):
-        def download(settings, url, path):
-            path.write_bytes(b"imported")
-        with patch.object(jobs, "transfer_file", side_effect=download):
-            result, _ = self.job("import", {"path": "upload.txt", "url": "https://files.example.org/file"})
-        self.assertIsNone(result["reason"])
-        self.assertEqual(result["files"]["created"], [result["file"]])
-        self.assertEqual(self.job("read", {"path": "upload.txt"})[0]["text"], "imported")
-        self.assertEqual(self.storage.objects, {})
-
-    def test_image_view_returns_local_bytes(self):
-        image = b"\x89PNG\r\n\x1a\nexample"
-        with patch.object(jobs, "transfer_file", side_effect=lambda settings, url, path: path.write_bytes(image)):
-            self.job("import", {"path": "image.png", "url": "https://files.example.org/image"})
-        result, _ = self.job("view", {"path": "image.png"})
-        self.assertEqual(result["encoding"], "base64")
-        self.assertEqual(base64.b64decode(result["content"]), image)
-        self.assertNotIn("url", result["file"])
-        self.assertEqual(self.storage.objects, {})
-
-    def test_run_restores_checkpoint_and_keeps_changes_local(self):
-        content = b"before"
-        digest = hashlib.sha256(content).hexdigest()
-        self.storage.objects[self.conversation_id, digest] = content
-        self.manifest = {"file.txt": {"size": len(content), "sha256": digest}}
-        self.uploaded = {digest}
-        result, after = self.job("run", {"language": "python", "code": "from pathlib import Path; assert Path('file.txt').read_text() == 'before'; Path('file.txt').write_text('after'); raise ValueError()"})
-        self.assertEqual(result["reason"], "code_error")
-        self.assertEqual(result["files"]["changed"], [{"path": "file.txt", **after["file.txt"]}])
-        self.assertEqual(self.storage.objects, {(self.conversation_id, digest): content})
-        self.assertEqual(self.job("read", {"path": "file.txt"})[0]["text"], "after")
-
-    def test_failed_run_keeps_previous_files(self):
-        _, saved = self.job("write", {"path": "file.txt", "text": "before"})
-        with patch.object(sandbox, "submit", return_value={"reason": "memory_limit"}):
-            result, after = self.job("run", {"language": "python", "code": "example"})
-        self.assertEqual(result["reason"], "memory_limit")
-        self.assertEqual(saved, after)
-
-    def test_file_paths_and_manifest_limits(self):
-        for path in ("", "../file", "a//b", "/file", "a/./b", "a\\b", "a\n", "a/" + "x" * 256):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                validate_path(path)
-        self.assertEqual(validate_path("বাংলা/report.txt"), "বাংলা/report.txt")
-        limits = settings(max_file_bytes=4, max_saved_bytes=6)
-        for manifest in (
-            {"a": {"size": 5}},
-            {"a": {"size": 4}, "b": {"size": 3}},
-            {"a": {"size": 1}, "a/b": {"size": 1}},
-        ):
-            with self.subTest(manifest=manifest), self.assertRaises(ValueError):
-                validate_manifest(manifest, limits)
-
-    def test_sandbox_flags(self):
-        conversation = uuid4()
-        flags = sandbox.sandbox_options(self.settings, conversation)
-        self.assertIn("--runtime=runsc", flags)
-        self.assertIn("--network=none", flags)
-        self.assertIn("--read-only", flags)
-        self.assertIn("--security-opt=no-new-privileges", flags)
-        self.assertIn("--memory-swap=1073741824", flags)
-        self.assertIn("--label=org.nivritcore.sandbox=true", flags)
-        self.assertIn(f"--label=org.nivritcore.conversation={conversation}", flags)
-        self.assertTrue(any(flag.startswith("--pids-limit=") for flag in flags))
-        self.assertTrue(any(flag.startswith("--tmpfs=/workspace") for flag in flags))
-        self.assertTrue(any(flag.startswith("--tmpfs=/tmp") for flag in flags))
 
 
 class TransferTests(unittest.TestCase):
@@ -283,114 +70,195 @@ class TransferTests(unittest.TestCase):
             transfers.download(Response(b"abcde"), Path(root) / "file", 4, float("inf"))
 
 
-class QueueTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.conversation_id = uuid4()
-        self.conversation = SimpleNamespace(state="active", last_used_at=datetime.now(UTC))
-        self.session = SimpleNamespace(
-            scalar=AsyncMock(return_value=None),
-            execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
-            add=Mock(),
-            commit=AsyncMock(),
-        )
-        self.settings = settings()
-        queue = patch.object(service, "lock_queue", new_callable=AsyncMock)
-        conversation = patch.object(service, "find_conversation", return_value=self.conversation)
-        worker = patch.object(service, "worker_available", new_callable=AsyncMock, return_value=True)
-        queue.start()
-        conversation.start()
-        worker.start()
-        self.addCleanup(queue.stop)
-        self.addCleanup(conversation.stop)
-        self.addCleanup(worker.stop)
 
-    async def submit(self, code="print(1)"):
-        return await service.submit(
-            self.session, self.settings, "backend", self.conversation_id, "same-key",
-            "run", {"language": "python", "code": code},
-        )
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "workspaces").mkdir()
+        (root / "runtime").mkdir()
+        self.settings = settings(work_root=root)
+        self.storage = Mock(bucket="testing")
+        self.enterContext(patch.object(quotas, "assign", return_value={"bytes_used": 0}))
+        self.enterContext(patch("app.workers.workspaces.UID", os.getuid()))
+        self.workspace = Workspace(id=uuid4(), project_id=10000, state="pending")
+        self.local = LocalWorkspace(self.settings, self.workspace)
+        self.conversation = uuid4()
+        self.cwd = self.local.path / "conversations" / str(self.conversation)
+        with self.local.open(self.conversation):
+            pass
+        self.workspace.state = "active"
 
-    async def test_idempotent_retry_survives_worker_unavailability(self):
-        first = await self.submit()
-        self.session.scalar.return_value = first
-        with patch.object(service, "worker_available", new=AsyncMock(return_value=False)):
-            self.assertIs(await self.submit(), first)
-        self.session.commit.assert_awaited_once()
-        with self.assertRaises(service.ServiceError) as error:
-            await self.submit("print(2)")
-        self.assertEqual(error.exception.status, 409)
+    def job(self, kind, **payload):
+        op = Operation(id=uuid4(), conversation_id=self.conversation, kind=kind, payload=payload)
+        with self.local.open(self.conversation) as (fd, _):
+            return jobs.file_job(self.settings, self.storage, fd, op)
 
-    async def test_same_conversation_waits_and_another_conversation_is_busy(self):
-        self.session.execute.return_value = SimpleNamespace(all=lambda: [(uuid4(), 1)])
-        with self.assertRaises(service.ServiceError) as error:
-            await self.submit()
-        self.assertEqual(error.exception.code, "busy")
-        self.assertIsNotNone(error.exception.retry_after)
-        self.session.execute.return_value = SimpleNamespace(all=lambda: [(self.conversation_id, 1)])
-        self.assertEqual((await self.submit()).conversation_id, self.conversation_id)
+    def test_local_files_scopes_and_deletion(self):
+        self.job("write", path="nested/file", text="text")
+        self.job("write", path="shared/file", text="shared", scope="workspace")
+        self.job("write", path="MEMORY.md", text="mine", scope="workspace")
+        with patch.object(jobs.hashlib, "sha256", side_effect=AssertionError):
+            self.assertEqual(self.job("list")["files"], [{"path": "nested/file", "size": 4}])
+        self.job("edit", path="nested/file", old_text="text", new_text="new")
+        self.assertEqual(self.job("read", path="nested/file")["text"], "new")
+        with self.assertRaises(FileError):
+            self.job("edit", path="nested/file", old_text="missing", new_text="bad")
+        self.assertEqual(self.job("stat", path="nested/file")["file"]["sha256"], hashlib.sha256(b"new").hexdigest())
+        self.assertEqual(base64.b64decode(self.job("view", path="nested/file")["content"]), b"new")
+        first, self.conversation = self.conversation, uuid4()
+        self.assertEqual(self.job("list")["files"], [])
+        self.assertEqual(self.job("read", path=f"conversations/{first}/nested/file", scope="workspace")["text"], "new")
+        self.job("write", path="y", text="other")
+        self.local.purge(first)
+        self.assertFalse(self.cwd.exists())
+        self.assertEqual(self.job("read", path="y")["text"], "other")
+        self.assertEqual(self.job("read", path="shared/file", scope="workspace")["text"], "shared")
+        self.job("remove", path="y")
+        self.assertEqual(self.job("list")["files"], [])
+        self.assertFalse(self.storage.mock_calls)
+        with patch.object(quotas, "clear"):
+            self.local.purge(None)
+        self.assertFalse(self.local.path.exists())
+        with self.assertRaises(FileNotFoundError), self.local.open(first):
+            pass
 
-    async def test_expiry_does_not_reopen_conversation(self):
-        self.conversation.last_used_at -= timedelta(days=self.settings.retention_days + 1)
-        with self.assertRaises(service.ServiceError) as error:
-            await self.submit()
-        self.assertEqual(error.exception.status, 410)
-        self.assertEqual(error.exception.code, "conversation_expired")
-        self.session.add.assert_not_called()
+    def test_refuses_unsafe_components_links_and_special_files(self):
+        outside = self.settings.work_root / "outside"
+        outside.write_text("safe")
+        (self.cwd / "link").symlink_to(outside)
+        (self.cwd / "parent").symlink_to(outside.parent)
+        os.mkfifo(self.cwd / "pipe")
+        for path in ("/path", "../outside", "a//b", "a/../b", "a/.", "a\\b"):
+            with self.assertRaises(ValueError):
+                validate_path(path)
+        for path in ("link", "parent/outside", "pipe"):
+            for kind in ("read", "write", "edit", "remove"):
+                with self.assertRaises((OSError, FileError)):
+                    self.job(kind, path=path, text="bad", old_text="safe", new_text="bad")
+        self.assertEqual(self.job("list")["files"], [])
+        self.local.purge(self.conversation)
+        self.assertEqual(outside.read_text(), "safe")
+
+    def test_skill_version_cache_and_update(self):
+        def stage(settings, prefix, name, target):
+            (target / "SKILL.md").write_text(prefix)
+        self.storage.stage_skill.side_effect = stage
+        with self.local.open(self.conversation) as (fd, _):
+            for version in ("v1", "v1", "v2"):
+                jobs.install_skill(self.settings, self.storage, fd,
+                                   {"skill_name": "pdf", "skill_prefix": version})
+                self.assertEqual((self.local.path / ".skills/pdf/SKILL.md").read_text(), version)
+        self.assertEqual(self.storage.stage_skill.call_count, 2)
+
+    def test_import_and_explicit_export(self):
+        with patch.object(jobs, "transfer_file", side_effect=lambda s, url, p: p.write_bytes(b"upload")):
+            self.job("import", path="artifact", url="https://files.example.org/file")
+        self.storage.put.assert_not_called()
+        self.storage.put.side_effect = lambda key, file, size: self.assertEqual(file.read(), b"upload")
+        info = self.job("get", path="artifact")["file"]
+        self.assertTrue(info["key"].startswith(f"conversations/{self.conversation}/"))
+        self.storage.put.assert_called_once()
+
+    def test_local_operations_with_exports_disabled(self):
+        self.storage = Storage(settings(s3_bucket=None, s3_endpoint_url=None))
+        self.job("write", path="local", text="ok")
+        with self.assertRaises(FileError) as exc:
+            self.job("get", path="local")
+        self.assertEqual(exc.exception.code, "export_unavailable")
+        self.assertEqual(self.job("read", path="local")["text"], "ok")
+        self.assertNotIn("client", self.storage.__dict__)
+
+    def test_quota_failure_prevents_workspace_setup(self):
+        with patch.object(quotas, "assign", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.job("write", path="test", text="bad")
+        self.assertFalse((self.cwd / "test").exists())
+
+    def test_sandbox_limits_and_persistent_mount(self):
+        config = settings(sandbox_memory_bytes=268435456)
+        flags = sandbox.sandbox_options(config, uuid4())
+        for flag in ("--runtime=runsc", "--network=none", "--read-only", "--security-opt=no-new-privileges",
+                     "--memory-swap=268435456", "--label=org.nivritcore.sandbox=true"):
+            self.assertIn(flag, flags)
+        self.assertTrue(any(flag.startswith("--pids-limit=") for flag in flags))
+        self.assertFalse(any(flag.startswith("--tmpfs=/workspace") for flag in flags))
+        self.assertTrue(any(flag.startswith("--tmpfs=/tmp") for flag in flags))
+        with patch.object(sandbox, "docker") as docker, patch.object(sandbox, "wait_ready"):
+            container = sandbox.create(uuid4(), uuid4(), self.local.path, self.settings)
+            self.assertIn(f"--mount=type=bind,source={self.local.path},target=/workspace", docker.call_args_list[0].args)
+            self.assertFalse(container.input.is_relative_to(self.local.path))
+
+    def test_overlapping_container_is_temporary_and_reuse_is_local(self):
+        pool = Pool(self.settings, uuid4())
+        def op():
+            return Operation(id=uuid4(), conversation_id=uuid4(), payload={"language": "shell", "code": "true"})
+        first, second = Mock(), Mock()
+        calls = []
+        def run(container, *args):
+            calls.append(container)
+            if len(calls) == 1:
+                pool.run(self.local, op())
+            return {"reason": None}
+        with (patch.object(sandbox, "create", side_effect=[first, second]),
+              patch.object(sandbox, "submit", side_effect=run), patch.object(sandbox, "stop") as stop,
+              patch.object(sandbox, "is_running", return_value=True)):
+            pool.run(self.local, op())
+            pool.run(self.local, op())
+            self.assertEqual(calls, [first, second, first])
+            stop.assert_called_once_with(second)
+            pool.cleanup(drain=True)
+            stop.assert_called_with(first)
 
 
 class StorageTests(unittest.TestCase):
-    def test_skill_download_uses_prefix_and_checks_named_workspace_paths(self):
+    def test_staging_and_export(self):
         storage = Storage(settings(skills_bucket="skills"))
         prefix = f"skills/{uuid4()}/{uuid4()}/"
         data = b"skill"
         with Stubber(storage.client) as adapter, tempfile.TemporaryDirectory() as root:
             listing = {"Contents": [{"Key": prefix + "SKILL.md", "Size": len(data)}]}
-            params = {"Bucket": "skills", "Prefix": prefix}
-            adapter.add_response("list_objects_v2", listing, params)
+            adapter.add_response("list_objects_v2", listing, {"Bucket": "skills", "Prefix": prefix})
             adapter.add_response("get_object", {"Body": StreamingBody(io.BytesIO(data), len(data))},
                                  {"Bucket": "skills", "Key": prefix + "SKILL.md"})
-            storage.stage_skill(settings(), prefix, "pdf", Path(root) / "staged", {})
-            self.assertEqual((Path(root) / "staged" / "SKILL.md").read_bytes(), data)
-            adapter.add_response("list_objects_v2", listing, params)
-            with self.assertRaisesRegex(ValueError, "conflicts"):
-                storage.stage_skill(settings(), prefix, "pdf", Path(root) / "other", {
-                    ".skills/pdf/SKILL.md": {"size": len(data)},
-                })
-            adapter.assert_no_pending_responses()
-
-    def test_s3_upload_restore_and_purge_share_tenant_prefix(self):
-        storage = Storage(settings(s3_endpoint_url="https://example.r2.cloudflarestorage.com"))
-        conversation = uuid4()
-        data = b"test file"
-        digest = hashlib.sha256(data).hexdigest()
-        prefix = f"conversations/{conversation}/"
-        key = prefix + digest
-        reference = file_info(settings(), conversation, "test.txt", {"size": len(data), "sha256": digest})
-        self.assertEqual((reference.bucket, reference.key), ("testing", key))
-        with Stubber(storage.client) as adapter, tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
-            destination = Path(root) / "restored"
-            source.write_bytes(data)
+            storage.stage_skill(settings(), prefix, "pdf", Path(root))
+            self.assertEqual((Path(root) / "SKILL.md").read_bytes(), data)
+            key = export_key(uuid4(), uuid4())
             adapter.add_response("put_object", {}, {
                 "Bucket": "testing", "Key": key, "Body": ANY, "ContentLength": len(data),
             })
-            adapter.add_response(
-                "get_object", {"Body": StreamingBody(io.BytesIO(data), len(data))},
-                {"Bucket": "testing", "Key": key},
-            )
-            adapter.add_response(
-                "list_objects_v2", {"Contents": [{"Key": key}]},
-                {"Bucket": "testing", "Prefix": prefix},
-            )
-            adapter.add_response("delete_objects", {}, {
-                "Bucket": "testing", "Delete": {"Objects": [{"Key": key}], "Quiet": True},
-            })
-            storage.put(conversation, digest, source)
-            storage.restore(conversation, {"size": len(data), "sha256": digest}, destination)
-            storage.prune(conversation, {})
-            self.assertEqual(destination.read_bytes(), data)
+            adapter.add_response("delete_object", {}, {"Bucket": "testing", "Key": key})
+            storage.put(key, io.BytesIO(data), len(data))
+            storage.remove(key)
             adapter.assert_no_pending_responses()
 
 
-if __name__ == "__main__":
-    unittest.main()
+class AdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.session = Mock(scalar=AsyncMock(), execute=AsyncMock(), get=AsyncMock(), commit=AsyncMock())
+        self.config = settings()
+        self.conversation = Mock(id=uuid4(), workspace_id=uuid4(), state="active")
+        self.enterContext(patch.object(service, "find_conversation", return_value=self.conversation))
+        self.host = self.enterContext(patch.object(service, "require_host", new_callable=AsyncMock))
+
+    async def submit(self, code="pass"):
+        return await service.submit(self.session, self.config, "app", self.conversation.id,
+                                    "key", "run", {"language": "python", "code": code})
+
+    async def test_idempotent_retry_works_offline_and_payload_conflicts(self):
+        self.session.scalar.side_effect = [None, 0, None, 0]
+        first = await self.submit()
+        self.session.scalar.side_effect = None
+        self.session.scalar.return_value = first
+        self.host.side_effect = service.unavailable()
+        self.assertIs(await self.submit(), first)
+        with self.assertRaises(service.ServiceError) as error:
+            await self.submit("other")
+        self.assertEqual(error.exception.status, 409)
+        self.session.commit.assert_awaited_once()
+
+    async def test_new_conversation_busy_and_same_conversation_queued(self):
+        self.session.scalar.side_effect = [None, 0, None, 1, None, 1, uuid4()]
+        with self.assertRaises(service.ServiceError) as error:
+            await self.submit()
+        self.assertEqual(error.exception.code, "busy")
+        self.assertEqual((await self.submit()).conversation_id, self.conversation.id)

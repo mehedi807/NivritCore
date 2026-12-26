@@ -1,5 +1,4 @@
 import importlib.util
-import json
 import os
 import shutil
 import sys
@@ -35,8 +34,12 @@ class SupervisorTests(unittest.TestCase):
         self.tmp = self.root / "tmp"
         for directory in (self.input, self.output, self.workspace, self.tmp):
             directory.mkdir()
-        (self.input / "files").mkdir()
+        self.conversation = uuid4()
+        self.cwd = self.workspace / "conversations" / str(self.conversation)
+        self.cwd.mkdir(parents=True)
         uid = 65532 if os.geteuid() == 0 else os.getuid()
+        os.chown(self.cwd, uid, uid)
+        self.root.chmod(0o755)
         patches = [
             patch.object(supervisor, "INPUT", self.input),
             patch.object(supervisor, "OUTPUT", self.output),
@@ -53,7 +56,7 @@ class SupervisorTests(unittest.TestCase):
 
     def spec(self, operation_id, code):
         return {
-            "operation_id": str(operation_id),
+            "conversation_id": str(self.conversation),
             "language": "python",
             "code": code,
             "timeout_seconds": 10,
@@ -63,22 +66,22 @@ class SupervisorTests(unittest.TestCase):
             "max_output_bytes": 65_536,
         }
 
-    def run_job(self, spec, baseline):
-        path = self.input / f"job-{spec['operation_id']}.json"
-        path.write_text(json.dumps(spec))
-        updated = supervisor.process_job(path, spec, baseline)
-        self.assertFalse(path.exists())
-        outcome = self.output / f"outcome-{spec['operation_id']}.json"
-        self.assertTrue(outcome.is_file())
-        result = json.loads(outcome.read_text())
-        self.assertIsNone(result["reason"], result)
-        return updated
+    def run_job(self, spec, reason=None):
+        result = supervisor.execute(spec, spec["code"].encode())
+        self.assertEqual(result["reason"], reason, result)
+        self.assertNotIn("files", result)
+
+    def test_failed_and_timed_out_writes_remain(self):
+        spec = self.spec(uuid4(), "open('failed', 'w').write('saved'); raise ValueError()")
+        self.run_job(spec, "code_error")
+        spec["code"] = "open('timeout', 'w').write('saved'); import time; time.sleep(15)"
+        spec["timeout_seconds"] = 1
+        self.run_job(spec, "time_limit")
+        for name in ("failed", "timeout"):
+            self.assertEqual((self.cwd / name).read_text(), "saved")
 
     def test_two_jobs_share_workspace_and_stray_process_is_killed(self):
-        beforeEach = self.input / "files" / "seed.txt"
-        beforeEach.write_text("seed")
-        supervisor.restore(self.input / "files")
-        baseline = None
+        (self.cwd / "seed.txt").write_text("seed")
         first_id, second_id = uuid4(), uuid4()
         first = self.spec(
             first_id,
@@ -89,8 +92,8 @@ pathlib.Path("stray.pid").write_text(str(child.pid))
 pathlib.Path("shared.txt").write_text("first")
 """,
         )
-        baseline = self.run_job(first, baseline)
-        pid = int((self.workspace / "stray.pid").read_text())
+        self.run_job(first)
+        pid = int((self.cwd / "stray.pid").read_text())
         until = time.monotonic() + 1
         while alive(pid) and time.monotonic() < until:
             time.sleep(0.01)
@@ -104,12 +107,6 @@ assert Path("shared.txt").read_text() == "first"
 Path("second.txt").write_text("second")
 """,
         )
-        baseline = self.run_job(second, baseline)
-        self.assertEqual((self.workspace / "second.txt").read_text(), "second")
-        self.assertTrue((self.output / f"files-{first_id}").is_dir() is False)
-        self.assertTrue((self.output / f"files-{second_id}" / "second.txt").is_file())
-        self.assertEqual(baseline, str(second_id))
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.run_job(second)
+        self.assertEqual((self.cwd / "second.txt").read_text(), "second")
+        self.assertFalse(list(self.output.iterdir()))

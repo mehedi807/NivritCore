@@ -8,7 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import ServiceSettings
-from app.features.conversations.models import Conversation
+from app.features.conversations.models import Conversation, Workspace
 from app.features.operations.models import Operation, Worker
 from app.features.operations.waits import notify_operations
 
@@ -29,16 +29,25 @@ async def lock_queue(session: AsyncSession) -> None:
     await session.execute(select(func.pg_advisory_xact_lock(QUEUE_LOCK)))
 
 
-async def worker_available(session: AsyncSession, settings: ServiceSettings) -> bool:
-    cutoff = datetime.now(UTC) - timedelta(seconds=settings.worker_stale_seconds)
-    return await session.scalar(
-        select(Worker.id).where(Worker.heartbeat_at > cutoff).limit(1)
-    ) is not None
+def healthy(settings):
+    return (Worker.capacity > 0) & (Worker.heartbeat_at > datetime.now(UTC) - timedelta(seconds=settings.worker_stale_seconds))
+
+
+def unavailable():
+    return ServiceError(503, "workspace_unavailable", "The assigned workspace is unavailable", 5)
+
+
+async def require_host(session, settings, workspace):
+    if workspace.state == "deleting":
+        raise ServiceError(410, "workspace_deleted", "Workspace deleted")
+    if not await session.scalar(select(Worker.id).where(
+        Worker.host_id == workspace.host_id, healthy(settings),
+    )):
+        raise unavailable()
 
 
 async def runtime_versions(session: AsyncSession, settings: ServiceSettings) -> dict | None:
-    cutoff = datetime.now(UTC) - timedelta(seconds=settings.worker_stale_seconds)
-    workers = (await session.scalars(select(Worker).where(Worker.heartbeat_at > cutoff))).all()
+    workers = (await session.scalars(select(Worker).where(healthy(settings)))).all()
     if not workers:
         return None
     versions = {}
@@ -63,10 +72,7 @@ async def find_conversation(
 
 def require_active(conversation: Conversation, settings: ServiceSettings) -> None:
     if conversation.state != "active":
-        reason = "expired" if conversation.state == "expired" else "deleted"
-        raise ServiceError(410, f"conversation_{reason}", f"Conversation {reason}")
-    if conversation.last_used_at + timedelta(days=settings.retention_days) <= datetime.now(UTC):
-        raise ServiceError(410, "conversation_expired", "Conversation expired")
+        raise ServiceError(410, "conversation_deleted", "Conversation deleted")
 
 
 def busy(settings: ServiceSettings) -> ServiceError:
@@ -79,7 +85,7 @@ async def submit(
     settings: ServiceSettings,
     application_id: str,
     conversation_id: UUID,
-    request_key: str,
+    request_key: str | None,
     kind: str,
     payload: dict,
 ) -> Operation:
@@ -88,33 +94,33 @@ async def submit(
     ).hexdigest()
     await lock_queue(session)
     conversation = await find_conversation(session, application_id, conversation_id, lock=True)
-    require_active(conversation, settings)
-    existing = await session.scalar(
-        select(Operation).where(
-            Operation.conversation_id == conversation_id, Operation.request_key == request_key
+    if kind != "usage":
+        require_active(conversation, settings)
+    if request_key is not None:
+        existing = await session.scalar(
+            select(Operation).where(
+                Operation.conversation_id == conversation_id, Operation.request_key == request_key
+            )
         )
-    )
-    if existing is not None:
-        if existing.request_hash != digest:
-            raise ServiceError(409, "idempotency_conflict", "This key already identifies another request")
-        return existing
+        if existing is not None:
+            if existing.request_hash != digest:
+                raise ServiceError(409, "idempotency_conflict", "This key already identifies another request")
+            return existing
 
-    now = datetime.now(UTC)
-    if not await worker_available(session, settings):
-        raise ServiceError(503, "worker_unavailable", "The sandbox worker is unavailable", 5)
-    admitted = (
-        await session.execute(
-            select(Operation.conversation_id, func.count())
-            .where(Operation.status.in_(ACTIVE), Operation.kind != "purge")
-            .group_by(Operation.conversation_id)
-        )
-    ).all()
-    counts = dict(admitted)
-    pending = counts.get(conversation_id, 0)
+    await require_host(session, settings, await session.get(Workspace, conversation.workspace_id))
+    pending = await session.scalar(select(func.count()).select_from(Operation).where(
+        Operation.status.in_(ACTIVE), Operation.conversation_id == conversation_id,
+    ))
     if pending >= settings.max_queued_per_conversation + 1:
         raise busy(settings)
-    if not pending and len(counts) >= settings.total_worker_slots:
-        raise busy(settings)
+    if kind == "run" and not await session.scalar(select(Operation.id).where(
+        Operation.status.in_(ACTIVE), Operation.conversation_id == conversation_id, Operation.kind == "run",
+    ).limit(1)):
+        admitted = await session.scalar(select(func.count(func.distinct(Operation.conversation_id))).where(
+            Operation.status.in_(ACTIVE), Operation.kind == "run",
+        ))
+        if admitted >= settings.total_worker_slots:
+            raise busy(settings)
 
     operation = Operation(
         conversation_id=conversation_id,
@@ -123,7 +129,7 @@ async def submit(
         request_hash=digest,
         payload=payload,
     )
-    conversation.last_used_at = now
+    conversation.last_used_at = datetime.now(UTC)
     session.add(operation)
     await session.commit()
     return operation
@@ -139,7 +145,8 @@ async def get_operation(
     # Read access and operation state from the same snapshot during concurrent deletion.
     row = (
         await session.execute(
-            select(Conversation, Operation)
+            select(Conversation, Operation, Workspace.state)
+            .join(Workspace, Workspace.id == Conversation.workspace_id)
             .outerjoin(
                 Operation,
                 (Operation.conversation_id == Conversation.id) & (Operation.id == operation_id),
@@ -149,11 +156,13 @@ async def get_operation(
     ).one_or_none()
     if row is None:
         raise ServiceError(404, "conversation_not_found", "Conversation not found")
-    conversation, operation = row
+    conversation, operation, workspace_state = row
+    if workspace_state == "deleting":
+        raise ServiceError(410, "workspace_deleted", "Workspace deleted")
     if operation is None:
         require_active(conversation, settings)
         raise ServiceError(404, "operation_not_found", "Operation not found")
-    if operation.kind != "purge":
+    if operation.kind not in ("purge", "usage"):
         require_active(conversation, settings)
     return operation
 
@@ -171,23 +180,23 @@ async def delete_conversation(
         )
         if operation is not None:
             return operation
+        raise ServiceError(410, "conversation_deleted", "Conversation deleted")
     conversation.state = "deleted"
-    failed = await session.scalars(
-        update(Operation)
-        .where(Operation.conversation_id == conversation_id, Operation.status == "queued")
-        .values(
-            status="failed", payload={}, result={"reason": "conversation_deleted"},
-            finished_at=datetime.now(UTC),
-        )
-        .returning(Operation.id)
-    )
-    running = await session.scalars(
-        select(Operation.id).where(
-            Operation.conversation_id == conversation_id, Operation.status == "running",
-        )
-    )
-    await notify_operations(session, [*failed, *running])
+    await revoke(session, [conversation_id], "conversation_deleted")
     operation = Operation(conversation_id=conversation_id, kind="purge")
     session.add(operation)
     await session.commit()
     return operation
+
+
+async def revoke(session, ids, reason):
+    failed = await session.scalars(
+        update(Operation)
+        .where(Operation.conversation_id.in_(ids), Operation.status == "queued")
+        .values(status="failed", payload={}, result={"reason": reason}, finished_at=datetime.now(UTC))
+        .returning(Operation.id)
+    )
+    running = await session.scalars(
+        select(Operation.id).where(Operation.conversation_id.in_(ids), Operation.status == "running")
+    )
+    await notify_operations(session, [*failed, *running])
