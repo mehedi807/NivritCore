@@ -196,7 +196,7 @@ def execute(spec: dict, code: bytes) -> dict:
         process = subprocess.Popen(
             COMMANDS[spec["language"]], stdin=source, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=environment, start_new_session=True,
-            cwd=WORKSPACE / "conversations" / str(UUID(spec["conversation_id"])),
+            cwd=WORKSPACE / "sessions" / str(UUID(spec["session_id"])),
             preexec_fn=child_limits, **child_identity(),
         )
         readers = [

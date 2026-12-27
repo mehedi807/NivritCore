@@ -8,10 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 
 from app.core.dependencies import get_session
-from app.features.conversations.models import Conversation, Workspace
+from app.features.workspaces.models import WorkspaceSession, Workspace
 from app.features.operations import service
 from app.features.operations.models import Operation, Worker
 from app.features.operations.waits import OperationEvents
@@ -66,10 +66,10 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         gateway_token = "a" * 43
         authorization = {"Authorization": "Bearer " + gateway_token}
         headers = authorization | {"Idempotency-Key": "request-1"}
-        conversation = uuid4()
-        route = f"/api/v1/conversations/{conversation}/runs"
+        path = "/api/v1/workspaces/team-001/sessions/task_17"
+        route = path + "/runs"
         operation = SimpleNamespace(
-            id=uuid4(), conversation_id=conversation, kind="run", status="queued", result=None,
+            id=uuid4(), session_id=uuid4(), kind="run", status="queued", result=None,
             created_at=datetime.now(UTC), started_at=None, finished_at=None,
         )
         environment = {
@@ -104,8 +104,11 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(code, 202)
                     self.assertEqual(result["id"], str(operation.id))
-                    self.assertTrue(result_headers[b"location"].endswith(str(operation.id).encode()))
-                    self.assertEqual(submit.call_args.args[2:6], ("backend", conversation, "request-1", "run"))
+                    self.assertEqual(result_headers[b"location"].decode(), f"{path}/operations/{operation.id}")
+                    self.assertEqual(result["workspace_id"], "team-001")
+                    self.assertEqual(result["session_id"], "task_17")
+                    self.assertNotIn(str(operation.session_id), json.dumps(result))
+                    self.assertEqual(submit.call_args.args[2:7], ("backend", "team-001", "task_17", "request-1", "run"))
                     code, _, error = await request(
                         "POST", route, headers, {"language": "invalid", "code": "PRIVATE_CODE"},
                     )
@@ -127,11 +130,11 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                         "language": "python", "code": "pass", "skill_name": "pdf", "skill_prefix": prefix,
                     })
                     self.assertEqual(code, 202)
-                    self.assertEqual(submit.call_args.args[6]["skill_name"], "pdf")
-                    self.assertEqual(submit.call_args.args[6]["skill_prefix"], prefix)
+                    self.assertEqual(submit.call_args.args[7]["skill_name"], "pdf")
+                    self.assertEqual(submit.call_args.args[7]["skill_prefix"], prefix)
                     submit.reset_mock()
                     code, _, _ = await request(
-                        "POST", f"/api/v1/conversations/{conversation}/file-operations",
+                        "POST", path + "/file-operations",
                         headers, {"kind": "export", "path": "hello.txt", "url": "https://example.org"},
                     )
                     self.assertEqual(code, 422)
@@ -141,15 +144,14 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                         if kind != "list":
                             payload["path"] = "hello.txt"
                         code, _, _ = await request(
-                            "POST", f"/api/v1/conversations/{conversation}/file-operations",
+                            "POST", path + "/file-operations",
                             headers, payload,
                         )
                         self.assertEqual(code, 202)
-                        self.assertEqual(submit.call_args.args[5:7], (kind, {k: v for k, v in payload.items() if k != "kind"}))
+                        self.assertEqual(submit.call_args.args[6:8], (kind, {k: v for k, v in payload.items() if k != "kind"}))
 
     async def test_file_endpoints_return_workspace_metadata(self):
-        conversation_id = uuid4()
-        path = f"/api/v1/conversations/{conversation_id}"
+        path = "/api/v1/workspaces/w/sessions/s"
         token = "a" * 43
         auth = {"Authorization": "Bearer " + token}
         digest = "a" * 64
@@ -170,15 +172,18 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             patch("app.features.operations.router.worker_request", worker),
         ):
             async with app.router.lifespan_context(app):
-                for payload in (None, {}, {"user_id": " "}, {"user_id": "a\x00b"}):
-                    code, _, _ = await request("POST", "/api/v1/conversations", auth, payload)
-                    self.assertEqual(code, 422)
+                self.assertEqual((await request("POST", "/api/v1/conversations", auth))[0], 404)
+                for invalid in ("..", "a b", "x" * 256, "bad\\id"):
+                    for invalid_path in (f"/workspaces/{invalid}/sessions/s", f"/workspaces/w/sessions/{invalid}"):
+                        code, _, _ = await request("GET", "/api/v1" + invalid_path + "/files", auth)
+                        self.assertEqual(code, 422)
+                worker.assert_not_awaited()
                 code, _, result = await request("GET", path + "/file?path=hello.txt", auth)
                 self.assertEqual(code, 200)
                 self.assertEqual(result, {
                     "path": "hello.txt", "size": 5, "sha256": digest,
                 })
-                self.assertEqual(worker.call_args.args[-2:], ("stat", {"scope": "conversation", "path": "hello.txt"}))
+                self.assertEqual(worker.call_args.args[-2:], ("stat", {"scope": "session", "path": "hello.txt"}))
                 code, _, files = await request("GET", path + "/files", auth)
                 self.assertEqual(code, 200)
                 self.assertEqual(files, [result])
@@ -193,10 +198,10 @@ class OperationStatusTests(unittest.IsolatedAsyncioTestCase):
         gateway_token = "a" * 43
         self.authorization = {"Authorization": "Bearer " + gateway_token}
         self.operation = SimpleNamespace(
-            id=uuid4(), conversation_id=uuid4(), kind="run", status="queued", result=None,
+            id=uuid4(), session_id=uuid4(), kind="run", status="queued", result=None,
             created_at=datetime.now(UTC), started_at=None, finished_at=None,
         )
-        self.path = f"/api/v1/conversations/{self.operation.conversation_id}/operations/{self.operation.id}"
+        self.path = f"/api/v1/workspaces/w/sessions/s/operations/{self.operation.id}"
         self.enterContext(patch.dict(os.environ, {
             "DATABASE_URL": "postgresql+asyncpg://nivritcore@db/nivritcore",
             "GATEWAY_TOKENS": json.dumps({"backend": gateway_token}),
@@ -326,8 +331,8 @@ class OperationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 401)
         self.get_operation.assert_not_awaited()
         for status, error_code in (
-            (404, "conversation_not_found"), (404, "operation_not_found"),
- (410, "conversation_deleted"),
+            (404, "session_not_found"), (404, "operation_not_found"),
+            (410, "session_deleted"),
         ):
             self.get_operation.side_effect = service.ServiceError(status, error_code, error_code)
             code, _, error = await self.status("?wait=10")
@@ -338,11 +343,11 @@ class OperationStatusTests(unittest.IsolatedAsyncioTestCase):
 
         self.get_operation.side_effect = None
         task = await self.park()
-        self.get_operation.side_effect = service.ServiceError(410, "conversation_deleted", "deleted")
+        self.get_operation.side_effect = service.ServiceError(410, "session_deleted", "deleted")
         self.events.wake(self.operation.id)
         code, _, error = await asyncio.wait_for(task, 2)
         self.assertEqual(code, 410)
-        self.assertEqual(error["error"]["code"], "conversation_deleted")
+        self.assertEqual(error["error"]["code"], "session_deleted")
         self.assertFalse(self.events.waiters)
 
     async def test_disconnect_and_cancellation_unregister_waiters(self):
@@ -385,25 +390,18 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.closed.put_nowait(None)
 
         app.state.session_factory = session
-        self.conversation_id = uuid4()
+        self.base = "/api/v1/workspaces/team/sessions/first"
         self.worker_id = uuid4()
-        self.workspace_id = uuid4()
         self.host_id = uuid4()
         now = datetime.now(UTC)
         async with self.sessions.begin() as session:
-            session.add(Workspace(id=self.workspace_id, application_id="wait-test",
-                                  user_id="test", host_id=self.host_id, state="active"))
-            await session.flush()
-            session.add_all([
-                Conversation(id=self.conversation_id, application_id="wait-test", workspace_id=self.workspace_id),
-                Worker(
-                    id=self.worker_id, host_id=self.host_id, free_bytes=10**10, hostname="wait-test", started_at=now, heartbeat_at=now,
-                    capacity=1, tools={},
-                ),
-            ])
+            session.add(Worker(
+                id=self.worker_id, host_id=self.host_id, free_bytes=10**10, hostname="wait-test",
+                started_at=now, heartbeat_at=now, capacity=1, tools={},
+            ))
         self.addAsyncCleanup(self.cleanup_rows)
         code, _, submitted = await request(
-            "POST", f"/api/v1/conversations/{self.conversation_id}/runs",
+            "POST", self.base + "/runs",
             self.authorization | {"Idempotency-Key": str(uuid4())},
             {"language": "python", "code": "print('done')"},
         )
@@ -411,19 +409,22 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.closed.get_nowait()
         claimed = await claim(self.sessions, app.state.settings, self.worker_id)
         self.assertIsNotNone(claimed)
-        self.operation, _ = claimed
+        self.operation, workspace = claimed
+        self.workspace_uuid = workspace.id
+        self.session_uuid = self.operation.session_id
+        self.assertEqual((submitted["workspace_id"], submitted["session_id"]), ("team", "first"))
+        async with self.sessions.begin() as session:
+            await session.execute(update(Workspace).where(Workspace.id == workspace.id).values(state="active"))
         self.assertEqual(str(self.operation.id), submitted["id"])
 
     async def cleanup_rows(self):
         async with self.sessions.begin() as session:
-            await session.execute(delete(Operation).where(Operation.conversation_id == self.conversation_id))
-            await session.execute(delete(Conversation).where(Conversation.id == self.conversation_id))
             await session.execute(delete(Workspace).where(Workspace.host_id == self.host_id))
             await session.execute(delete(Worker).where(Worker.host_id == self.host_id))
 
     async def create_operation(self, status):
         operation = Operation(
-            conversation_id=self.conversation_id, kind="run", status=status,
+            session_id=self.session_uuid, kind="run", status=status,
             worker_id=uuid4() if status == "running" else None,
             started_at=datetime.now(UTC) if status == "running" else None,
         )
@@ -432,7 +433,7 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         return operation
 
     def path(self, operation_id):
-        return f"/api/v1/conversations/{self.conversation_id}/operations/{operation_id}"
+        return f"{self.base}/operations/{operation_id}"
 
     async def park(self, operation_id, wait=10):
         task = asyncio.create_task(request(
@@ -452,24 +453,43 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["status"], "succeeded")
         self.assertEqual(body["result"]["stdout"], "done")
 
-    async def test_identity_scope_worker_affinity_and_file_capacity(self):
-        async def create(user, auth):
-            status, _, body = await request("POST", "/api/v1/conversations", auth, {"user_id": user})
-            self.assertEqual(status, 201, body)
-            return body
+    async def test_first_use_concurrency_and_application_isolation(self):
+        path = "/api/v1/workspaces/new/sessions/same"
+        other = {"Authorization": "Bearer " + "b" * 43}
 
-        same = await create("test", self.authorization)
-        other = await create("other", self.authorization)
-        foreign = await create("test", {"Authorization": "Bearer " + "b" * 43})
-        self.assertEqual(same["workspace_id"], str(self.workspace_id))
-        self.assertEqual(len({item["workspace_id"] for item in (same, other, foreign)}), 3)
-        path = "/api/v1/conversations/" + same["id"]
+        async def submit(base, auth):
+            code, _, body = await request("POST", base + "/file-operations",
+                                          auth | {"Idempotency-Key": "same-key"}, {"kind": "list"})
+            self.assertEqual(code, 202, body)
+            return body["id"]
+
+        for method in ("GET", "DELETE"):
+            self.assertEqual((await request(method, path, self.authorization))[0], 404)
+        async with self.sessions() as db:
+            self.assertIsNone(await db.scalar(select(Workspace.id).where(Workspace.external_id == "new")))
+        first, retry = await asyncio.gather(submit(path, self.authorization), submit(path, self.authorization))
+        self.assertEqual(first, retry)
+        second = await submit(path.replace("/new/", "/second/"), self.authorization)
+        foreign = await submit(path, other)
+        self.assertEqual(len({first, second, foreign}), 3)
+        async with self.sessions() as db:
+            rows = (await db.execute(select(WorkspaceSession.id, Workspace.id).join(Workspace).where(
+                WorkspaceSession.external_id == "same", Workspace.host_id == self.host_id,
+            ))).all()
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(len({row[1] for row in rows}), 3)
+        for base, auth in ((path, other), (path.replace("/new/", "/second/"), self.authorization)):
+            code, _, _ = await request("GET", base + "/operations/" + first, auth)
+            self.assertEqual(code, 404)
+
+    async def test_workspace_affinity_and_file_capacity(self):
+        path = "/api/v1/workspaces/team/sessions/second"
         status, _, _ = await request("POST", path + "/file-operations",
                                       self.authorization | {"Idempotency-Key": "file"}, {"kind": "list"})
         self.assertEqual(status, 202)
         queued = await self.create_operation("queued")
         file, workspace = await claim(self.sessions, app.state.settings, self.worker_id)
-        self.assertEqual((file.kind, workspace.id), ("list", self.workspace_id))
+        self.assertEqual((file.kind, workspace.id), ("list", self.workspace_uuid))
         self.assertIsNone(await claim(self.sessions, app.state.settings, self.worker_id))
         await finish(self.sessions, self.operation, {"reason": None})
         async with self.sessions.begin() as session:
@@ -480,10 +500,10 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         replacement = uuid4()
         await register_worker(self.sessions, replacement, self.host_id, "new", 1, {}, 10**10)
         picked, workspace = await claim(self.sessions, app.state.settings, replacement)
-        self.assertEqual((picked.id, workspace.id), (queued.id, self.workspace_id))
+        self.assertEqual((picked.id, workspace.id), (queued.id, self.workspace_uuid))
 
     async def test_workspace_deletion_waits_for_running_jobs(self):
-        path = f"/api/v1/workspaces/{self.workspace_id}"
+        path = "/api/v1/workspaces/team"
         self.assertEqual((await request("DELETE", path, self.authorization))[0], 202)
         self.assertEqual((await request("GET", path, self.authorization))[0], 410)
         self.assertEqual((await request("GET", self.path(self.operation.id), self.authorization))[0], 410)
@@ -531,11 +551,11 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         running_wait = await self.park(self.operation.id)
         queued_wait = await self.park(queued.id)
         async with self.sessions() as session:
-            purge = await service.delete_conversation(session, "wait-test", self.conversation_id)
+            purge = await service.delete_session(session, "wait-test", "team", "first")
         for task in (running_wait, queued_wait):
             code, _, body = await asyncio.wait_for(task, 3)
             self.assertEqual(code, 410)
-            self.assertEqual(body["error"]["code"], "conversation_deleted")
+            self.assertEqual(body["error"]["code"], "session_deleted")
         await finish(self.sessions, self.operation, {"reason": None})
         async with self.sessions.begin() as session:
             purge = await session.get(Operation, purge.id)
@@ -547,7 +567,7 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["status"], "succeeded")
 
-    async def test_owner_and_persistent_conversation(self):
+    async def test_owner_and_persistent_session(self):
         code, _, _ = await request(
             "GET", self.path(self.operation.id) + "?wait=10", {"Authorization": "Bearer " + "b" * 43},
         )
@@ -557,7 +577,7 @@ class OperationDatabaseTests(unittest.IsolatedAsyncioTestCase):
         task = await self.park(self.operation.id, wait=1)
         async with self.sessions.begin() as session:
             await session.execute(
-                update(Conversation).where(Conversation.id == self.conversation_id).values(
+                update(WorkspaceSession).where(WorkspaceSession.id == self.session_uuid).values(
                     last_used_at=datetime.now(UTC) - timedelta(days=31),
                 )
             )

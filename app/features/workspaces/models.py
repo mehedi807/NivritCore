@@ -9,11 +9,11 @@ from app.models.base import Base
 
 class Workspace(Base):
     __tablename__ = "workspaces"
-    __table_args__ = (UniqueConstraint("application_id", "user_id"),)
+    __table_args__ = (UniqueConstraint("application_id", "external_id"),)
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     application_id: Mapped[str] = mapped_column(String(64))
-    user_id: Mapped[str] = mapped_column(String(255))
+    external_id: Mapped[str] = mapped_column(String(255))
     host_id: Mapped[UUID] = mapped_column(index=True)
     project_id: Mapped[int] = mapped_column(Identity(start=10000), unique=True)
     state: Mapped[str] = mapped_column(String(16), server_default="pending")
@@ -23,11 +23,12 @@ class Workspace(Base):
     )
 
 
-class Conversation(Base):
-    __tablename__ = "conversations"
+class WorkspaceSession(Base):
+    __tablename__ = "sessions"
+    __table_args__ = (UniqueConstraint("workspace_id", "external_id"),)
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
-    application_id: Mapped[str] = mapped_column(String(64))
+    external_id: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

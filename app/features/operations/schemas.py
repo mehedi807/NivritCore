@@ -57,11 +57,11 @@ class RunRequest(Input):
         return self
 
 
-Scope = Literal["conversation", "workspace"]
+Scope = Literal["session", "workspace"]
 
 
 class FileInput(Input):
-    scope: Scope = Field(default="conversation", description="Base directory for relative paths")
+    scope: Scope = Field(default="session", description="Base directory for relative paths")
 
 
 class FileWrite(FileInput):
@@ -117,7 +117,8 @@ class OperationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
-    conversation_id: UUID
+    workspace_id: str
+    session_id: str
     kind: str
     status: Literal["queued", "running", "succeeded", "failed"]
     result: dict | None

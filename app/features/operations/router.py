@@ -11,44 +11,55 @@ from app.features.operations import service
 from app.features.operations.models import Operation
 from app.features.operations.schemas import Scope, FileMetadata, FilePath, FileRequest, OperationResponse, RunRequest
 from app.features.operations.tools import TOOLS
+from app.features.workspaces.schemas import GatewayID
 
 router = APIRouter()
-CONVERSATION = "/conversations/{conversation_id}"
+SESSION = "/workspaces/{workspace_id}/sessions/{session_id}"
 RequestKey = Annotated[str, Header(alias="Idempotency-Key", pattern=r"^[!-~]{1,128}$")]
 
 
-def operation_response(response: Response, operation: Operation) -> OperationResponse:
-    response.headers["Location"] = (
-        f"/api/v1/conversations/{operation.conversation_id}/operations/{operation.id}"
+def public_operation(operation: Operation, workspace_id: str, session_id: str) -> OperationResponse:
+    return OperationResponse(
+        id=operation.id, workspace_id=workspace_id, session_id=session_id,
+        kind=operation.kind, status=operation.status, result=operation.result,
+        created_at=operation.created_at, started_at=operation.started_at, finished_at=operation.finished_at,
     )
+
+
+def operation_url(workspace_id: str, session_id: str, operation_id: UUID) -> str:
+    return f"/api/v1/workspaces/{workspace_id}/sessions/{session_id}/operations/{operation_id}"
+
+
+def operation_response(response: Response, operation: Operation, workspace_id: str, session_id: str) -> OperationResponse:
+    response.headers["Location"] = operation_url(workspace_id, session_id, operation.id)
     if operation.status in service.ACTIVE:
         response.headers["Retry-After"] = "1"
     else:
         response.status_code = 200
-    return OperationResponse.model_validate(operation)
+    return public_operation(operation, workspace_id, session_id)
 
 
-@router.post(CONVERSATION + "/runs", status_code=202)
+@router.post(SESSION + "/runs", status_code=202)
 async def run_code(
-    conversation_id: UUID, payload: RunRequest, response: Response, request_key: RequestKey,
+    workspace_id: GatewayID, session_id: GatewayID, payload: RunRequest, response: Response, request_key: RequestKey,
     application_id: ApplicationID, session: DatabaseSession, settings: AppSettings,
 ) -> OperationResponse:
     operation = await service.submit(
-        session, settings, application_id, conversation_id, request_key, "run", payload.model_dump(exclude_none=True)
+        session, settings, application_id, workspace_id, session_id, request_key, "run", payload.model_dump(exclude_none=True)
     )
-    return operation_response(response, operation)
+    return operation_response(response, operation, workspace_id, session_id)
 
 
-@router.post(CONVERSATION + "/file-operations", status_code=202)
+@router.post(SESSION + "/file-operations", status_code=202)
 async def change_file(
-    conversation_id: UUID, payload: FileRequest, response: Response, request_key: RequestKey,
+    workspace_id: GatewayID, session_id: GatewayID, payload: FileRequest, response: Response, request_key: RequestKey,
     application_id: ApplicationID, session: DatabaseSession, settings: AppSettings,
 ) -> OperationResponse:
     operation = await service.submit(
-        session, settings, application_id, conversation_id, request_key,
+        session, settings, application_id, workspace_id, session_id, request_key,
         payload.kind, payload.model_dump(exclude={"kind"}, exclude_defaults=True),
     )
-    return operation_response(response, operation)
+    return operation_response(response, operation, workspace_id, session_id)
 
 
 async def wake_on_disconnect(request: Request, event: asyncio.Event) -> None:
@@ -60,11 +71,11 @@ async def wake_on_disconnect(request: Request, event: asyncio.Event) -> None:
 
 
 @router.get(
-    CONVERSATION + "/operations/{operation_id}",
+    SESSION + "/operations/{operation_id}",
     responses={202: {"model": OperationResponse, "description": "Operation still active after waiting"}},
 )
 async def operation_status(
-    conversation_id: UUID, operation_id: UUID, request: Request, response: Response,
+    workspace_id: GatewayID, session_id: GatewayID, operation_id: UUID, request: Request, response: Response,
     application_id: ApplicationID, settings: AppSettings,
     wait: Annotated[int, Query(ge=0, description="Seconds to wait for completion, up to MAX_WAIT_SECONDS")] = 0,
 ) -> OperationResponse:
@@ -74,9 +85,9 @@ async def operation_status(
     async def current_operation() -> OperationResponse:
         async with request.app.state.session_factory() as session:
             operation = await service.get_operation(
-                session, settings, application_id, conversation_id, operation_id
+                session, application_id, workspace_id, session_id, operation_id
             )
-            return OperationResponse.model_validate(operation)
+            return public_operation(operation, workspace_id, session_id)
 
     if wait:
         loop = asyncio.get_running_loop()
@@ -107,24 +118,24 @@ async def operation_status(
         response.headers["Retry-After"] = "1"
         if wait:
             response.status_code = 202
-            response.headers["Location"] = f"/api/v1/conversations/{conversation_id}/operations/{operation_id}"
+            response.headers["Location"] = operation_url(workspace_id, session_id, operation_id)
     return operation
 
 
-@router.delete(CONVERSATION, status_code=202)
-async def delete_conversation(
-    conversation_id: UUID, response: Response, application_id: ApplicationID, session: DatabaseSession,
+@router.delete(SESSION, status_code=202)
+async def delete_session(
+    workspace_id: GatewayID, session_id: GatewayID, response: Response, application_id: ApplicationID, session: DatabaseSession,
 ) -> OperationResponse:
-    operation = await service.delete_conversation(session, application_id, conversation_id)
-    return operation_response(response, operation)
+    operation = await service.delete_session(session, application_id, workspace_id, session_id)
+    return operation_response(response, operation, workspace_id, session_id)
 
 
-async def worker_request(request, session, settings, application_id, conversation_id, kind, payload):
+async def worker_request(request, session, settings, application_id, workspace_id, session_id, kind, payload):
     operation = await service.submit(
-        session, settings, application_id, conversation_id, None, kind, payload
+        session, settings, application_id, workspace_id, session_id, None, kind, payload
     )
     try:
-        return await wait_for_metadata(request, settings, application_id, conversation_id, operation.id)
+        return await wait_for_metadata(request, settings, application_id, workspace_id, session_id, operation.id)
     finally:
         # These GET requests have no public operation URL or idempotency key.
         # Cancel unclaimed work and discard the transient response after reading.
@@ -134,7 +145,7 @@ async def worker_request(request, session, settings, application_id, conversatio
         await session.commit()
 
 
-async def wait_for_metadata(request, settings, application_id, conversation_id, operation_id):
+async def wait_for_metadata(request, settings, application_id, workspace_id, session_id, operation_id):
     # Never hold a DB connection while waiting for the worker.
     with request.app.state.operation_events.register(operation_id) as event:
         deadline = asyncio.get_running_loop().time() + min(10, settings.max_wait_seconds)
@@ -142,7 +153,7 @@ async def wait_for_metadata(request, settings, application_id, conversation_id, 
             event.clear()
             async with request.app.state.session_factory() as current:
                 row = await service.get_operation(
-                    current, settings, application_id, conversation_id, operation_id
+                    current, application_id, workspace_id, session_id, operation_id
                 )
             if row.status not in service.ACTIVE:
                 if row.status == "succeeded":
@@ -160,22 +171,22 @@ async def wait_for_metadata(request, settings, application_id, conversation_id, 
                 pass
 
 
-@router.get(CONVERSATION + "/files", response_model_exclude_none=True)
+@router.get(SESSION + "/files", response_model_exclude_none=True)
 async def list_files(
-    request: Request, conversation_id: UUID, application_id: ApplicationID, session: DatabaseSession,
-    settings: AppSettings, scope: Scope = "conversation",
+    request: Request, workspace_id: GatewayID, session_id: GatewayID, application_id: ApplicationID, session: DatabaseSession,
+    settings: AppSettings, scope: Scope = "session",
 ) -> list[FileMetadata]:
-    result = await worker_request(request, session, settings, application_id, conversation_id,
+    result = await worker_request(request, session, settings, application_id, workspace_id, session_id,
                                   "list", {"scope": scope})
     return result["files"]
 
 
-@router.get(CONVERSATION + "/file")
+@router.get(SESSION + "/file")
 async def read_file(
-    request: Request, conversation_id: UUID, path: FilePath, application_id: ApplicationID,
-    session: DatabaseSession, settings: AppSettings, scope: Scope = "conversation",
+    request: Request, workspace_id: GatewayID, session_id: GatewayID, path: FilePath, application_id: ApplicationID,
+    session: DatabaseSession, settings: AppSettings, scope: Scope = "session",
 ) -> FileMetadata:
-    result = await worker_request(request, session, settings, application_id, conversation_id,
+    result = await worker_request(request, session, settings, application_id, workspace_id, session_id,
                                   "stat", {"scope": scope, "path": path})
     return result["file"]
 

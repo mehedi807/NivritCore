@@ -50,12 +50,12 @@ class API:
         except HTTPError as error:
             return error
 
-    def submit(self, conversation, kind, payload, key=None):
-        path = f"{conversation}/{'runs' if kind == 'run' else 'file-operations'}"
+    def submit(self, session, kind, payload, key=None):
+        path = f"{session}/{'runs' if kind == 'run' else 'file-operations'}"
         return self.request("POST", path, payload, key=key or str(uuid4()), expect=(200, 202))
 
-    def wait(self, conversation, operation, reason=None):
-        path = f"{conversation}/operations/{operation['id']}?wait={self.wait_seconds}"
+    def wait(self, session, operation, reason=None):
+        path = f"{session}/operations/{operation['id']}?wait={self.wait_seconds}"
         until = time.monotonic() + 480
         while time.monotonic() < until:
             current = self.request("GET", path, expect=(200, 202), timeout=max(20, self.wait_seconds + 10))
@@ -65,14 +65,14 @@ class API:
             time.sleep(1)
         raise AssertionError(f"Operation {operation['id']} did not finish")
 
-    def run(self, conversation, code, *, language="python", reason=None):
-        return self.wait(conversation, self.submit(conversation, "run", {"language": language, "code": code}), reason)
+    def run(self, session, code, *, language="python", reason=None):
+        return self.wait(session, self.submit(session, "run", {"language": language, "code": code}), reason)
 
-    def read(self, conversation, path):
-        return self.wait(conversation, self.submit(conversation, "file", {"kind": "read", "path": path}))["result"]["text"].encode("utf-8")
+    def read(self, session, path):
+        return self.wait(session, self.submit(session, "file", {"kind": "read", "path": path}))["result"]["text"].encode("utf-8")
 
-    def get(self, conversation, path):
-        return self.wait(conversation, self.submit(conversation, "file", {"kind": "get", "path": path}))["result"]["file"]
+    def get(self, session, path):
+        return self.wait(session, self.submit(session, "file", {"kind": "get", "path": path}))["result"]["file"]
 
     def read_object(self, file):
         assert "url" not in file
@@ -82,13 +82,13 @@ class API:
         finally:
             body.close()
 
-    def disconnect_after_submission(self, conversation, payload, key):
+    def disconnect_after_submission(self, session, payload, key):
         parsed = urlsplit(self.url)
         transport = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         connection = transport(parsed.hostname, port=parsed.port, timeout=10)
         try:
             connection.request(
-                "POST", parsed.path + conversation + "/runs", body=json.dumps(payload),
+                "POST", parsed.path + session + "/runs", body=json.dumps(payload),
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": "Bearer " + self.token,
@@ -99,14 +99,14 @@ class API:
             connection.close()
 
 
-def verify_files(api, conversation):
-    created = api.run(conversation, (FIXTURES / "render_fixtures.py").read_text())
+def verify_files(api, session):
+    created = api.run(session, (FIXTURES / "render_fixtures.py").read_text())
     expected = {"sample." + suffix for suffix in ("txt", "py", "pdf", "docx", "xlsx", "pptx", "png", "mp4")}
     assert "files" not in created["result"]
-    created_files = {file["path"]: file for file in api.request("GET", conversation + "/files")}
+    created_files = {file["path"]: file for file in api.request("GET", session + "/files")}
     assert set(created_files) == expected
     assert all({"url", "bucket", "key"}.isdisjoint(file) for file in created_files.values())
-    assert api.read_object(api.get(conversation, "sample.png")).startswith(b"\x89PNG")
+    assert api.read_object(api.get(session, "sample.png")).startswith(b"\x89PNG")
     summary = json.loads(created["result"]["stdout"])
     print("Video workload:", json.dumps(summary, sort_keys=True))
     elapsed = (
@@ -122,7 +122,7 @@ def verify_files(api, conversation):
     )
     assert (summary["width"], summary["height"]) == (1920, 1080), summary
     assert (summary["duration_s"], summary["fps"]) == (30, 30), summary
-    files = {item["path"]: item["size"] for item in api.request("GET", conversation + "/files")}
+    files = {item["path"]: item["size"] for item in api.request("GET", session + "/files")}
     video_bytes = files["sample.mp4"]
     saved_bytes = sum(files.values())
     print(f"Video file: {video_bytes} bytes; saved folder: {saved_bytes} bytes")
@@ -132,9 +132,9 @@ def verify_files(api, conversation):
     assert saved_bytes <= MAX_SAVED_BYTES, (
         f"Saved folder is {saved_bytes} bytes, over {MAX_SAVED_BYTES} bytes"
     )
-    edited = api.run(conversation, (FIXTURES / "edit_fixtures.py").read_text())
+    edited = api.run(session, (FIXTURES / "edit_fixtures.py").read_text())
     assert "files" not in edited["result"]
-    edited_files = {file["path"]: file for file in api.request("GET", conversation + "/files")}
+    edited_files = {file["path"]: file for file in api.request("GET", session + "/files")}
     assert set(edited_files) == expected
     for name, signature in (
         ("sample.txt", b"Edited text"), ("sample.py", b"print(43)"), ("sample.pdf", b"%PDF"),
@@ -142,54 +142,51 @@ def verify_files(api, conversation):
         ("sample.png", b"\x89PNG"), ("sample.mp4", b"\x00\x00\x00"),
     ):
         assert {"url", "bucket", "key"}.isdisjoint(edited_files[name])
-        assert api.read_object(api.get(conversation, name)).startswith(signature), name
-    return api.get(conversation, "sample.txt")["bucket"]
+        assert api.read_object(api.get(session, name)).startswith(signature), name
+    return api.get(session, "sample.txt")
 
 
-def verify_runs(api, conversation, *, long_run: bool, capacity: bool):
+def verify_runs(api, session, *, long_run: bool, capacity: bool):
     payload = {
         "language": "python",
         "code": "from pathlib import Path\np=Path('count.txt')\np.write_text(str(1+int(p.read_text()) if p.exists() else 1))",
     }
     key = str(uuid4())
-    api.disconnect_after_submission(conversation, payload, key)
-    initial = api.submit(conversation, "run", payload, key)
-    completed = api.wait(conversation, initial)
-    retry = api.submit(conversation, "run", payload, key)
+    api.disconnect_after_submission(session, payload, key)
+    initial = api.submit(session, "run", payload, key)
+    completed = api.wait(session, initial)
+    retry = api.submit(session, "run", payload, key)
     assert retry["id"] == completed["id"] and retry["status"] == "succeeded"
     assert "files" not in completed["result"]
-    assert api.read(conversation, "count.txt") == b"1"
+    assert api.read(session, "count.txt") == b"1"
     api.request(
-        "POST", conversation + "/runs", {"language": "python", "code": "print('different')"},
+        "POST", session + "/runs", {"language": "python", "code": "print('different')"},
         key=key, expect=409,
     )
-    first = api.submit(conversation, "run", {
+    first = api.submit(session, "run", {
         "language": "shell",
         "code": "sleep 5; printf 'first' > ordered.txt",
     })
-    second = api.submit(conversation, "run", {
+    second = api.submit(session, "run", {
         "language": "node",
         "code": "import fs from 'node:fs'; if (fs.readFileSync('ordered.txt', 'utf8') !== 'first') process.exit(1);",
     })
     if capacity:
-        created = api.request("POST", "/api/v1/conversations", {"user_id": str(uuid4())}, expect=201)
-        other = "/api/v1/conversations/" + created["id"]
-        try:
-            busy = api.request(
-                "POST", other + "/runs", {"language": "python", "code": "pass"},
-                key=str(uuid4()), expect=503,
-            )
-            assert busy["error"]["code"] == "busy"
-        finally:
-            api.request("DELETE", "/api/v1/workspaces/" + created["workspace_id"], expect=202)
-    api.wait(conversation, first)
-    api.wait(conversation, second)
+        other = session.rsplit("/", 1)[0] + "/second"
+        busy = api.request(
+            "POST", other + "/runs", {"language": "python", "code": "pass"},
+            key=str(uuid4()), expect=503,
+        )
+        assert busy["error"]["code"] == "busy"
+        api.request("GET", other, expect=404)
+    api.wait(session, first)
+    api.wait(session, second)
     if long_run:
-        api.run(conversation, "import time; time.sleep(295); print('long run completed')")
+        api.run(session, "import time; time.sleep(295); print('long run completed')")
 
 
-def verify_isolation(api, conversation, *, limits: bool):
-    result = api.run(conversation, """
+def verify_isolation(api, session, *, limits: bool):
+    result = api.run(session, """
 import os
 import socket
 from pathlib import Path
@@ -202,50 +199,50 @@ print('x' * 1100000)
 """)
     assert result["result"]["stdout_truncated"]
     if limits:
-        api.run(conversation, "data=[]\nwhile True: data.append(bytearray(16 * 1024 * 1024))", reason="memory_limit")
-        api.run(conversation, "from pathlib import Path; assert Path('sample.txt').read_text() == 'Edited text\\n'; print('server still usable')")
+        api.run(session, "data=[]\nwhile True: data.append(bytearray(16 * 1024 * 1024))", reason="memory_limit")
+        api.run(session, "from pathlib import Path; assert Path('sample.txt').read_text() == 'Edited text\\n'; print('server still usable')")
 
 
-def verify_links(api, conversation, download):
-    written = api.wait(conversation, api.submit(
-        conversation, "file", {"kind": "write", "path": "direct.txt", "text": "written"},
+def verify_links(api, session, download):
+    written = api.wait(session, api.submit(
+        session, "file", {"kind": "write", "path": "direct.txt", "text": "written"},
     ))
     assert {"url", "bucket", "key"}.isdisjoint(written["result"]["file"])
-    assert api.read(conversation, "direct.txt") == b"written"
-    edited = api.wait(conversation, api.submit(
-        conversation, "file",
+    assert api.read(session, "direct.txt") == b"written"
+    edited = api.wait(session, api.submit(
+        session, "file",
         {"kind": "edit", "path": "direct.txt", "old_text": "written", "new_text": "edited"},
     ))
     assert {"url", "bucket", "key"}.isdisjoint(edited["result"]["file"])
-    assert api.read_object(api.get(conversation, "direct.txt")) == b"edited"
-    removed = api.wait(conversation, api.submit(
-        conversation, "file", {"kind": "remove", "path": "direct.txt"},
+    assert api.read_object(api.get(session, "direct.txt")) == b"edited"
+    removed = api.wait(session, api.submit(
+        session, "file", {"kind": "remove", "path": "direct.txt"},
     ))
     assert removed["result"]["reason"] is None
-    api.request("GET", conversation + "/file?path=direct.txt", expect=404)
+    api.request("GET", session + "/file?path=direct.txt", expect=404)
     if download:
-        operation = api.submit(conversation, "file", {"kind": "import", "path": "uploaded.txt", "url": download})
-        imported = api.wait(conversation, operation)
+        operation = api.submit(session, "file", {"kind": "import", "path": "uploaded.txt", "url": download})
+        imported = api.wait(session, operation)
         assert {"url", "bucket", "key"}.isdisjoint(imported["result"]["file"])
-        assert api.read(conversation, "uploaded.txt") == b"uploaded\n"
-        edited = api.run(conversation, "from pathlib import Path\np=Path('uploaded.txt')\np.write_text(p.read_text().upper())")
+        assert api.read(session, "uploaded.txt") == b"uploaded\n"
+        edited = api.run(session, "from pathlib import Path\np=Path('uploaded.txt')\np.write_text(p.read_text().upper())")
         assert "files" not in edited["result"]
-        assert api.read(conversation, "uploaded.txt") == b"UPLOADED\n"
+        assert api.read(session, "uploaded.txt") == b"UPLOADED\n"
 
 
-def verify_startup(api, conversation):
-    api.run(conversation, """
+def verify_startup(api, session):
+    api.run(session, """
 with open('startup-fixture.bin', 'wb') as file:
     for _ in range(90):
         file.write(b'0' * 1_000_000)
 """)
     operation = api.submit(
-        conversation, "file",
+        session, "file",
         {"kind": "write", "path": "startup-marker.txt", "text": "marker"},
     )
-    api.wait(conversation, operation)
+    api.wait(session, operation)
     operation = api.run(
-        conversation,
+        session,
         "from pathlib import Path\n"
         "assert Path('startup-fixture.bin').stat().st_size == 90_000_000\n"
         "assert Path('startup-marker.txt').read_text() == 'marker'",
@@ -256,7 +253,7 @@ with open('startup-fixture.bin', 'wb') as file:
     print(f"Sandbox startup after local write: {latency:.3f} seconds")
     assert latency <= 5, f"Startup with a warm 90 MB workspace took {latency:.3f} seconds"
     reused = api.run(
-        conversation,
+        session,
         "from pathlib import Path\n"
         "assert Path('startup-fixture.bin').stat().st_size == 90_000_000\n"
         "assert Path('startup-marker.txt').read_text() == 'marker'",
@@ -277,7 +274,7 @@ def main():
     parser.add_argument("--limits", action="store_true", help="include the sandbox memory-limit probe")
     parser.add_argument("--startup", action="store_true", help="check startup latency with a warm 90 MB workspace")
     parser.add_argument("--keep", action="store_true", help="keep the fixtures for a restart check")
-    parser.add_argument("--resume", help="verify files in a previously kept conversation")
+    parser.add_argument("--resume", nargs=2, metavar=("WORKSPACE", "SESSION"))
     args = parser.parse_args()
     if not 0 <= args.wait_seconds <= 110:
         parser.error("--wait-seconds must be between 0 and 110")
@@ -288,37 +285,38 @@ def main():
     )
     api = API(args.url, os.environ["NIVRITCORE_TEST_GATEWAY_TOKEN"], storage, args.wait_seconds)
     if args.resume:
-        assert api.read("/api/v1/conversations/" + args.resume, "sample.txt") == b"Edited text\n"
+        assert api.read(f"/api/v1/workspaces/{args.resume[0]}/sessions/{args.resume[1]}", "sample.txt") == b"Edited text\n"
         print("Saved files survived the restart")
         return
     api.request("GET", "/health")
     tools = api.request("GET", "/api/v1/runtime")
     assert {"python", "node", "ffmpeg", "pango"} <= tools.keys()
-    created = api.request("POST", "/api/v1/conversations", {"user_id": str(uuid4())}, expect=201)
-    conversation = "/api/v1/conversations/" + created["id"]
-    print(f"Conversation {conversation.rsplit('/', 1)[1]}", flush=True)
-    bucket = None
+    workspace = f"/api/v1/workspaces/{uuid4()}"
+    session = workspace + "/sessions/first"
+    print(f"Session {session}", flush=True)
+    exported = None
     try:
-        bucket = verify_files(api, conversation)
-        verify_runs(api, conversation, long_run=args.long_run, capacity=args.capacity)
-        verify_isolation(api, conversation, limits=args.limits)
-        verify_links(api, conversation, os.environ.get("NIVRITCORE_TEST_DOWNLOAD_URL"))
+        exported = verify_files(api, session)
+        assert api.request("GET", workspace + "/usage")["bytes_used"] > 0
+        assert api.request("GET", session)["session_id"] == "first"
+        verify_runs(api, session, long_run=args.long_run, capacity=args.capacity)
+        verify_isolation(api, session, limits=args.limits)
+        verify_links(api, session, os.environ.get("NIVRITCORE_TEST_DOWNLOAD_URL"))
         if args.startup:
-            verify_startup(api, conversation)
+            verify_startup(api, session)
         if other_token := os.environ.get("NIVRITCORE_TEST_SECOND_GATEWAY_TOKEN"):
-            API(args.url, other_token, storage).request("GET", conversation + "/files", expect=404)
+            API(args.url, other_token, storage).request("GET", session + "/files", expect=404)
     finally:
         if not args.keep:
-            api.wait(conversation, api.request("DELETE", conversation, expect=(200, 202)))
-            error = api.request("GET", conversation, expect=410)
-            assert error["error"]["code"] == "conversation_deleted"
-            if bucket is not None:
+            api.wait(session, api.request("DELETE", session, expect=(200, 202)))
+            error = api.request("GET", session, expect=410)
+            assert error["error"]["code"] == "session_deleted"
+            if exported is not None:
                 objects = storage.list_objects_v2(
-                    Bucket=bucket,
-                    Prefix=f"conversations/{conversation.rsplit('/', 1)[1]}/",
+                    Bucket=exported["bucket"], Prefix=exported["key"].rsplit("/", 1)[0] + "/",
                 )
                 assert not objects.get("Contents")
-            api.request("DELETE", "/api/v1/workspaces/" + created["workspace_id"], expect=202)
+            api.request("DELETE", workspace, expect=202)
     print("Live checks passed")
 
 

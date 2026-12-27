@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import and_, delete, or_, select, update
 
-from app.features.conversations.models import Conversation, Workspace
+from app.features.workspaces.models import WorkspaceSession, Workspace
 from app.features.operations.models import Operation, Worker
 from app.features.operations.service import lock_queue
 from app.features.operations.storage import export_key
@@ -64,13 +64,13 @@ async def expire(sessions, settings, storage, host_id):
         ).limit(500)
         await session.execute(delete(Operation).where(Operation.id.in_(old)))
         exports = (await session.execute(
-            select(Operation.id, Operation.conversation_id).join(Conversation).join(Workspace)
+            select(Operation.id, Operation.session_id).join(WorkspaceSession).join(Workspace)
             .where(Workspace.host_id == host_id, Operation.finished_at.is_not(None),
                    Operation.export_until <= now).order_by(Operation.export_until).limit(100)
         )).all()
-    for op_id, conversation_id in exports:
+    for op_id, session_id in exports:
         try:
-            await asyncio.to_thread(storage.remove, export_key(conversation_id, op_id))
+            await asyncio.to_thread(storage.remove, export_key(session_id, op_id))
         except Exception as exc:
             logging.warning("export_expiry_failed type=%s", type(exc).__name__)
             break

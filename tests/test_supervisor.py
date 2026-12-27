@@ -34,8 +34,8 @@ class SupervisorTests(unittest.TestCase):
         self.tmp = self.root / "tmp"
         for directory in (self.input, self.output, self.workspace, self.tmp):
             directory.mkdir()
-        self.conversation = uuid4()
-        self.cwd = self.workspace / "conversations" / str(self.conversation)
+        self.session_uuid = uuid4()
+        self.cwd = self.workspace / "sessions" / str(self.session_uuid)
         self.cwd.mkdir(parents=True)
         uid = 65532 if os.geteuid() == 0 else os.getuid()
         os.chown(self.cwd, uid, uid)
@@ -56,7 +56,7 @@ class SupervisorTests(unittest.TestCase):
 
     def spec(self, operation_id, code):
         return {
-            "conversation_id": str(self.conversation),
+            "session_id": str(self.session_uuid),
             "language": "python",
             "code": code,
             "timeout_seconds": 10,

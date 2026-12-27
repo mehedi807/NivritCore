@@ -30,8 +30,8 @@ def write_object(body, target: Path, size: int, deadline: float | None = None) -
         raise OSError("Skill file size mismatch")
 
 
-def export_key(conversation_id: UUID, operation_id: UUID) -> str:
-    return f"conversations/{conversation_id}/{operation_id}"
+def export_key(session_id: UUID, operation_id: UUID) -> str:
+    return f"sessions/{session_id}/{operation_id}"
 
 
 class Storage:

@@ -31,13 +31,13 @@ The worker uses a disposable probe to confirm block and inode enforcement before
 
 ### Database
 
-For v0.6.0 drain and stop the old stack. Preserve the previous database and bucket separately. Start with an empty application database. Alembic refuses an in-place upgrade with conversations or workers.
+For v0.6.0 drain and stop the old stack. Preserve the previous database and bucket separately. Start with an empty application database. The migration refuses populated earlier deployments, including the previous user-based v0.6 draft. Preserve old worker data separately. Deploy matching API, worker and sandbox builds together.
 
 `DATABASE_URL` points at any PostgreSQL server reachable over the network with SSL, whether managed or self-hosted. Use the form `postgresql+asyncpg://user:password@host:5432/database?ssl=require`. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) do not require SSL; every other host requires SSL, and `?ssl=require` is honored explicitly.
 
 The API opens one additional PostgreSQL connection per API process to listen for operation completion notifications. Use a direct PostgreSQL endpoint or a connection pooler in session mode. The API reconnects after interruptions, and operation status requests still check the database at their wait deadline while notifications are unavailable.
 
-Copy `.env.example` to `.env`. Set `DATABASE_URL` and pair each application ID with its own token in `GATEWAY_TOKENS`. Keep the application ID when rotating its token so it retains access to its conversations.
+Copy `.env.example` to `.env`. Set `DATABASE_URL` and pair each application ID with its own token in `GATEWAY_TOKENS`. Keep the application ID when rotating its token so it retains access to its sessions.
 
 For optional exports configure a dedicated private unversioned bucket on the worker with `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and write/delete access. For skills set `SKILLS_BUCKET` and grant list/read access. Local operations work with R2 disabled. For Cloudflare R2, use the endpoint `https://<account-id>.r2.cloudflarestorage.com`, region `auto`, and a bucket-scoped Object Read & Write token. The trusted AI backend uses its existing storage credentials to read objects using the returned bucket and key. Set `TRANSFER_HOSTS` to a JSON array of the exact public HTTPS hostnames used for file imports. [R2 API tokens](https://developers.cloudflare.com/r2/api/tokens/)
 
@@ -49,7 +49,7 @@ docker compose -f docker-compose.api.yml up -d --build
 docker compose -f docker-compose.worker.yml up -d --build
 ```
 
-Budget SSD space for persistent users plus concurrent transfers. Hard limits count allocated filesystem blocks (rounded down to KiB for configuration) and all inodes, including directories.
+Budget SSD space for persistent workspaces plus concurrent transfers. Hard limits count allocated filesystem blocks (rounded down to KiB for configuration) and all inodes, including directories.
 
 | Setting | Default |
 | --- | --- |
@@ -58,18 +58,18 @@ Budget SSD space for persistent users plus concurrent transfers. Hard limits cou
 | `MAX_RUN_SECONDS` | 300 |
 | `MAX_WAIT_SECONDS` | 60 (allowed range 1–110) |
 | `MAX_FILE_BYTES` | 200,000,000 |
-| `MAX_SAVED_BYTES` | 500,000,000 per user |
-| `MAX_SAVED_FILES` | 2,048 per user |
+| `MAX_SAVED_BYTES` | 500,000,000 per workspace |
+| `MAX_SAVED_FILES` | 2,048 per workspace |
 | `TOTAL_WORKER_SLOTS` | 1 concurrent run across workers |
 | `PER_WORKER_SLOTS` | 1 concurrent run per worker |
-| `PER_USER_SLOTS` | 2 runs, subject to both limits above |
+| `PER_WORKSPACE_SLOTS` | 2 runs, subject to both limits above |
 | `MAX_IDLE_CONTAINERS` | 1 per worker |
 | `FILE_SLOTS` | 1 concurrent local file operation per worker |
 | `TRANSFER_SLOTS` | 1 concurrent transfer job per worker |
 | `EXPORT_RETENTION_DAYS` | 1 day |
 | `WORKER_HEARTBEAT_SECONDS` | 5 |
 | `WORKER_STALE_SECONDS` | 60 |
-| `MAX_QUEUED_PER_CONVERSATION` | 8 waiting operations |
+| `MAX_QUEUED_PER_SESSION` | 8 waiting operations |
 | `RETENTION_DAYS` | 30 |
 | `SANDBOX_MEMORY_BYTES` | 1 GiB with container swap disabled |
 | `SANDBOX_SCRATCH_BYTES` | 128,000,000 |
@@ -79,7 +79,7 @@ Budget SSD space for persistent users plus concurrent transfers. Hard limits cou
 | `MAX_OUTPUT_BYTES` | 65,536 per output stream |
 | `TRANSFER_TIMEOUT_SECONDS` | 60 |
 
-Each user can reuse a warm container until idle expiry or eviction. A concurrent run in another conversation gets a temporary container. Files persist on SSD even if the worker is killed. Termination stops new claims and drains running jobs. Increase the Compose stop grace period if overriding job limits beyond ten minutes. Size RAM for active and idle containers. Keep production execution limits unchanged until benchmarked.
+Each workspace can reuse a warm container until idle expiry or eviction. A concurrent run in another session gets a temporary container. Files persist on SSD even if the worker is killed. Termination stops new claims and drains running jobs. Increase the Compose stop grace period if overriding job limits beyond ten minutes. Size RAM for active and idle containers. Keep production execution limits unchanged until benchmarked.
 
 ## Multi-VPS deployment
 
@@ -120,7 +120,7 @@ python3 tests/live.py --url https://tunnel.example.com --long-run
 
 `--capacity` assumes `TOTAL_WORKER_SLOTS=1` and `PER_WORKER_SLOTS=1`. Use `--long-run` to check that a 295-second operation can complete through the proxy. The live tests also close a submission connection before reading its response, then retry with the same key and check that the program ran once. To test imports, set `NIVRITCORE_TEST_DOWNLOAD_URL` to a presigned URL for a file containing `uploaded\n`. The suite reads imported files locally and checks explicit file delivery from object storage.
 
-Use `--keep`, record the conversation ID, restart the worker, and run `python3 tests/live.py --url <endpoint> --resume <conversation-id>`. Remove the test workspace when finished.
+Use `--keep`, record the workspace and session IDs, restart the worker, and run `python3 tests/live.py --url <endpoint> --resume <workspace-id> <session-id>`. Remove the test workspace when finished.
 
 ### Release checks
 
@@ -139,6 +139,6 @@ python tests/benchmark.py v0.5.8 "$DEVICE" --url "$API_URL"
 python tests/benchmark.py v0.6.0 "$DEVICE" --url "$API_URL"
 ```
 
-The rendering test compares decoded video frames and rasterized PDF pages with reference images. It also checks Arabic joining and direction and the formation of Bengali and Devanagari glyph clusters. The video sample is a 30-second 1920×1080 clip encoded at 30 fps. The test prints the encoding time. Record the host specifications alongside the timing. With `--startup`, the suite checks that code begins within five seconds of submission after writing into a workspace holding a 90 MB file and within one second on the next run in the same conversation.
+The rendering test compares decoded video frames and rasterized PDF pages with reference images. It also checks Arabic joining and direction and the formation of Bengali and Devanagari glyph clusters. The video sample is a 30-second 1920×1080 clip encoded at 30 fps. The test prints the encoding time. Record the host specifications alongside the timing. With `--startup`, the suite checks that code begins within five seconds of submission after writing into a workspace holding a 90 MB file and within one second on the next run in the same session.
 
 Check release images for current Debian and PyPI packages. Keep the license notices included by the Debian packages and Python distributions. Record the chosen base image, the resolved package versions, and applicable corresponding-source locations when distributing images. The sandbox image uses pypdf and Poppler for PDF work.

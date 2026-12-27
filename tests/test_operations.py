@@ -15,7 +15,7 @@ from app.core.config import WorkerSettings
 from app.features.operations import jobs, sandbox, service, transfers
 from app.features.operations.schemas import validate_path
 from app.features.operations.storage import Storage, export_key
-from app.features.conversations.models import Workspace
+from app.features.workspaces.models import Workspace
 from app.features.operations.models import Operation
 from app.workers import quotas
 from app.workers.sandboxes import Pool
@@ -82,15 +82,15 @@ class WorkspaceTests(unittest.TestCase):
         self.enterContext(patch("app.workers.workspaces.UID", os.getuid()))
         self.workspace = Workspace(id=uuid4(), project_id=10000, state="pending")
         self.local = LocalWorkspace(self.settings, self.workspace)
-        self.conversation = uuid4()
-        self.cwd = self.local.path / "conversations" / str(self.conversation)
-        with self.local.open(self.conversation):
+        self.session_uuid = uuid4()
+        self.cwd = self.local.path / "sessions" / str(self.session_uuid)
+        with self.local.open(self.session_uuid):
             pass
         self.workspace.state = "active"
 
     def job(self, kind, **payload):
-        op = Operation(id=uuid4(), conversation_id=self.conversation, kind=kind, payload=payload)
-        with self.local.open(self.conversation) as (fd, _):
+        op = Operation(id=uuid4(), session_id=self.session_uuid, kind=kind, payload=payload)
+        with self.local.open(self.session_uuid) as (fd, _):
             return jobs.file_job(self.settings, self.storage, fd, op)
 
     def test_local_files_scopes_and_deletion(self):
@@ -105,9 +105,9 @@ class WorkspaceTests(unittest.TestCase):
             self.job("edit", path="nested/file", old_text="missing", new_text="bad")
         self.assertEqual(self.job("stat", path="nested/file")["file"]["sha256"], hashlib.sha256(b"new").hexdigest())
         self.assertEqual(base64.b64decode(self.job("view", path="nested/file")["content"]), b"new")
-        first, self.conversation = self.conversation, uuid4()
+        first, self.session_uuid = self.session_uuid, uuid4()
         self.assertEqual(self.job("list")["files"], [])
-        self.assertEqual(self.job("read", path=f"conversations/{first}/nested/file", scope="workspace")["text"], "new")
+        self.assertEqual(self.job("read", path=f"sessions/{first}/nested/file", scope="workspace")["text"], "new")
         self.job("write", path="y", text="other")
         self.local.purge(first)
         self.assertFalse(self.cwd.exists())
@@ -136,14 +136,14 @@ class WorkspaceTests(unittest.TestCase):
                 with self.assertRaises((OSError, FileError)):
                     self.job(kind, path=path, text="bad", old_text="safe", new_text="bad")
         self.assertEqual(self.job("list")["files"], [])
-        self.local.purge(self.conversation)
+        self.local.purge(self.session_uuid)
         self.assertEqual(outside.read_text(), "safe")
 
     def test_skill_version_cache_and_update(self):
         def stage(settings, prefix, name, target):
             (target / "SKILL.md").write_text(prefix)
         self.storage.stage_skill.side_effect = stage
-        with self.local.open(self.conversation) as (fd, _):
+        with self.local.open(self.session_uuid) as (fd, _):
             for version in ("v1", "v1", "v2"):
                 jobs.install_skill(self.settings, self.storage, fd,
                                    {"skill_name": "pdf", "skill_prefix": version})
@@ -156,7 +156,7 @@ class WorkspaceTests(unittest.TestCase):
         self.storage.put.assert_not_called()
         self.storage.put.side_effect = lambda key, file, size: self.assertEqual(file.read(), b"upload")
         info = self.job("get", path="artifact")["file"]
-        self.assertTrue(info["key"].startswith(f"conversations/{self.conversation}/"))
+        self.assertTrue(info["key"].startswith(f"sessions/{self.session_uuid}/"))
         self.storage.put.assert_called_once()
 
     def test_local_operations_with_exports_disabled(self):
@@ -191,7 +191,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_overlapping_container_is_temporary_and_reuse_is_local(self):
         pool = Pool(self.settings, uuid4())
         def op():
-            return Operation(id=uuid4(), conversation_id=uuid4(), payload={"language": "shell", "code": "true"})
+            return Operation(id=uuid4(), session_id=uuid4(), payload={"language": "shell", "code": "true"})
         first, second = Mock(), Mock()
         calls = []
         def run(container, *args):
@@ -236,12 +236,13 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.session = Mock(scalar=AsyncMock(), execute=AsyncMock(), get=AsyncMock(), commit=AsyncMock())
         self.config = settings()
-        self.conversation = Mock(id=uuid4(), workspace_id=uuid4(), state="active")
-        self.enterContext(patch.object(service, "find_conversation", return_value=self.conversation))
+        self.session_uuid = Mock(id=uuid4(), workspace_id=uuid4(), state="active")
+        self.enterContext(patch.object(service, "resolve_session",
+                                       return_value=(Mock(state="active"), self.session_uuid)))
         self.host = self.enterContext(patch.object(service, "require_host", new_callable=AsyncMock))
 
     async def submit(self, code="pass"):
-        return await service.submit(self.session, self.config, "app", self.conversation.id,
+        return await service.submit(self.session, self.config, "app", "team", "first",
                                     "key", "run", {"language": "python", "code": code})
 
     async def test_idempotent_retry_works_offline_and_payload_conflicts(self):
@@ -256,9 +257,9 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status, 409)
         self.session.commit.assert_awaited_once()
 
-    async def test_new_conversation_busy_and_same_conversation_queued(self):
+    async def test_new_session_busy_and_same_session_queued(self):
         self.session.scalar.side_effect = [None, 0, None, 1, None, 1, uuid4()]
         with self.assertRaises(service.ServiceError) as error:
             await self.submit()
         self.assertEqual(error.exception.code, "busy")
-        self.assertEqual((await self.submit()).conversation_id, self.conversation.id)
+        self.assertEqual((await self.submit()).session_id, self.session_uuid.id)

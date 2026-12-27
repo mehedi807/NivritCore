@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import delete, select, update
 
-from app.features.conversations.models import Conversation, Workspace
+from app.features.workspaces.models import WorkspaceSession, Workspace
 from app.features.operations import jobs, sandbox
 from app.features.operations.models import Operation
 from app.features.operations.service import lock_queue
@@ -46,15 +46,15 @@ async def finish(sessions, operation, result):
         if retry:
             return
         if operation.kind == "purge_workspace":
-            workspace_id = select(Conversation.workspace_id).where(
-                Conversation.id == operation.conversation_id
+            workspace_id = select(WorkspaceSession.workspace_id).where(
+                WorkspaceSession.id == operation.session_id
             ).scalar_subquery()
             await session.execute(delete(Workspace).where(
                 Workspace.id == workspace_id, Workspace.state == "deleting",
             ))
         elif operation.kind == "purge":
             await session.execute(delete(Operation).where(
-                Operation.conversation_id == operation.conversation_id, Operation.id != operation.id,
+                Operation.session_id == operation.session_id, Operation.id != operation.id,
                 Operation.finished_at.is_not(None),
             ))
         await notify_operations(session, (updated,))
@@ -64,16 +64,16 @@ async def purge(sessions, storage, pool, local, operation):
     entire = operation.kind == "purge_workspace"
     if entire:
         await asyncio.to_thread(pool.cleanup, workspace_id=local.workspace.id)
-    await asyncio.to_thread(local.purge, None if entire else operation.conversation_id)
-    condition = (Conversation.workspace_id == local.workspace.id if entire
-                 else Conversation.id == operation.conversation_id)
+    await asyncio.to_thread(local.purge, None if entire else operation.session_id)
+    condition = (WorkspaceSession.workspace_id == local.workspace.id if entire
+                 else WorkspaceSession.id == operation.session_id)
     async with sessions() as session:
         exports = (await session.execute(
-            select(Operation.conversation_id, Operation.id).join(Conversation)
+            select(Operation.session_id, Operation.id).join(WorkspaceSession)
             .where(condition, Operation.export_until.is_not(None))
         )).all()
-    for conversation_id, op_id in exports:
-        await asyncio.to_thread(storage.remove, export_key(conversation_id, op_id))
+    for session_id, op_id in exports:
+        await asyncio.to_thread(storage.remove, export_key(session_id, op_id))
     return {"reason": None}
 
 
@@ -81,7 +81,7 @@ async def process(sessions, settings, storage, pool, operation, workspace):
     local = LocalWorkspace(settings, workspace)
     if operation.kind in jobs.PURGES:
         return await purge(sessions, storage, pool, local, operation)
-    conversation = None if operation.kind == "usage" else operation.conversation_id
+    session_uuid = None if operation.kind == "usage" else operation.session_id
     if workspace.state == "pending":
         def allocate():
             with local.open(None):
@@ -97,7 +97,7 @@ async def process(sessions, settings, storage, pool, operation, workspace):
         workspace.state = "active"
 
     def execute():
-        with local.open(conversation) as (root, usage):
+        with local.open(session_uuid) as (root, usage):
             if operation.kind == "usage":
                 return {"reason": None, "usage": usage}
             if operation.kind == "run":

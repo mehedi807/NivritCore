@@ -7,7 +7,7 @@
 
 A self-hosted code execution service for AI applications. It runs Python, JavaScript, and Bash in gVisor containers and exposes an HTTP API for submitting code, fetching results, and transferring files.
 
-Each application user has a persistent SSD workspace on an assigned worker. Each run starts a fresh process in `/workspace/conversations/<conversation-uuid>`. The user's other conversations, projects, skills and shared files are accessible under `/workspace`.
+The gateway chooses a `workspace_id` for persistent SSD storage and a `session_id` for each ordered stream of commands. The first run or file operation creates both as needed. Sessions in a workspace share all files, skills and quotas. Use a different workspace for each isolation boundary.
 
 - Runs code under gVisor with no network access
 - Enforces disk and inode limits with Linux project quotas
@@ -32,7 +32,7 @@ curl -fsS http://127.0.0.1:8000/health
 
 ## Run a program
 
-Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway token. Create a conversation with `POST /api/v1/conversations` and `{"user_id":"external-user-id"}`, then send the request below to `POST /api/v1/conversations/{id}/runs` with a unique `Idempotency-Key` header.
+Open the [interactive API docs](http://127.0.0.1:8000/docs) and enter a gateway token. Send the request below to `POST /api/v1/workspaces/project-42/sessions/first/runs` with a unique `Idempotency-Key` header. To start a second session on the same files, use `/api/v1/workspaces/project-42/sessions/second/runs`.
 
 ```json
 {

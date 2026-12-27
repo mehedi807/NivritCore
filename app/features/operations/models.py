@@ -11,14 +11,14 @@ from app.models.base import Base
 class Operation(Base):
     __tablename__ = "operations"
     __table_args__ = (
-        UniqueConstraint("conversation_id", "request_key"),
+        UniqueConstraint("session_id", "request_key"),
         Index("ix_operations_status_queue_position", "status", "queue_position"),
-        Index("ix_operations_conversation_status", "conversation_id", "status"),
+        Index("ix_operations_session_status", "session_id", "status"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     queue_position: Mapped[int] = mapped_column(BigInteger, Identity(always=True))
-    conversation_id: Mapped[UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    session_id: Mapped[UUID] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"))
     request_key: Mapped[str | None] = mapped_column(String(128))
     request_hash: Mapped[str | None] = mapped_column(String(64))
     kind: Mapped[str] = mapped_column(String(16))

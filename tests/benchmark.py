@@ -22,9 +22,12 @@ def containers():
 
 def measure(api, version, mb, device):
     legacy = version == "v0.5.8"
-    payload = None if legacy else {"user_id": str(uuid4())}
-    created = api.request("POST", "/api/v1/conversations", payload, expect=201)
-    path = "/api/v1/conversations/" + created["id"]
+    if legacy:
+        created = api.request("POST", "/api/v1/conversations", expect=201)
+        path = "/api/v1/conversations/" + created["id"]
+    else:
+        workspace = f"/api/v1/workspaces/{uuid4()}"
+        path = workspace + "/sessions/benchmark"
 
     def disk():
         fields = device.read_text().split()
@@ -65,7 +68,7 @@ for i in range(0, {mb}, 100):
         if legacy:
             api.wait(path, api.request("DELETE", path, expect=202))
         else:
-            api.request("DELETE", "/api/v1/workspaces/" + created["workspace_id"], expect=202)
+            api.request("DELETE", workspace, expect=202)
 
 
 if __name__ == "__main__":

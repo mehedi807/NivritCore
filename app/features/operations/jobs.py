@@ -23,7 +23,7 @@ TRANSFERS = ("import", "get", *PURGES)
 
 def run_spec(settings, operation):
     return {
-        "conversation_id": str(operation.conversation_id),
+        "session_id": str(operation.session_id),
         "language": operation.payload["language"],
         "code": operation.payload["code"],
         "timeout_seconds": settings.max_run_seconds,
@@ -104,20 +104,20 @@ def digest(path, file, limit, copy=None):
 
 def file_job(settings, storage, root, operation):
     kind, payload = operation.kind, operation.payload
-    base = [] if payload.get("scope") == "workspace" else ["conversations", str(operation.conversation_id)]
+    base = [] if payload.get("scope") == "workspace" else ["sessions", str(operation.session_id)]
     if kind == "list":
         with directory(root, base) as folder:
             return {"reason": None, "files": sorted(listing(folder), key=lambda item: item["path"])}
     path = validate_path(payload["path"])
     parts = base + path.split("/")
     if kind in ("write", "import", "edit", "remove") and (
-        parts[0] == ".skills" or (parts[0] == "conversations" and len(parts) < 3)
+        parts[0] == ".skills" or (parts[0] == "sessions" and len(parts) < 3)
     ):
         raise FileError("invalid_path", "Reserved workspace directory")
-    if not base and parts[0] == "conversations" and kind in ("write", "import"):
-        # Only the workspace manager creates conversation directories.
-        with directory(root, parts[:2]) as conversation:
-            with directory(conversation, parts[2:-1], create=True) as parent:
+    if not base and parts[0] == "sessions" and kind in ("write", "import"):
+        # Only the workspace manager creates session directories.
+        with directory(root, parts[:2]) as session_fd:
+            with directory(session_fd, parts[2:-1], create=True) as parent:
                 return operate(settings, storage, parent, operation, path, parts[-1])
     with directory(root, parts[:-1], create=kind in ("write", "import")) as parent:
         return operate(settings, storage, parent, operation, path, parts[-1])
@@ -163,7 +163,7 @@ def operate(settings, storage, parent, operation, path, name):
             with tempfile.TemporaryFile(dir=settings.work_root / "runtime") as artifact:
                 info = digest(path, source, settings.max_file_bytes, artifact)
                 artifact.seek(0)
-                key = export_key(operation.conversation_id, operation.id)
+                key = export_key(operation.session_id, operation.id)
                 storage.put(key, artifact, info["size"])
                 return {"reason": None, "file": dict(info, bucket=storage.bucket, key=key)}
         if kind == "view":

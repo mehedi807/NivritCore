@@ -14,7 +14,7 @@ from starlette.datastructures import MutableHeaders
 from app.core.config import Settings
 from app.core.database import make_engine
 from app.core.dependencies import DatabaseSession
-from app.features.conversations.router import router as conversations_router
+from app.features.workspaces.router import router as workspaces_router
 from app.features.operations.router import router as operations_router
 from app.features.operations.service import ServiceError
 from app.features.operations.waits import OperationEvents
@@ -39,11 +39,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="NivritCore",
-    description="Run code in isolated containers and manage persistent user workspaces.",
+    description="Run code in isolated containers and manage persistent workspaces.",
     version="0.6.0",
     lifespan=lifespan,
 )
-app.include_router(conversations_router, prefix="/api/v1")
+app.include_router(workspaces_router, prefix="/api/v1")
 app.include_router(operations_router, prefix="/api/v1")
 
 

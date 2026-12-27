@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 from app.core.config import WorkerSettings
-from app.features.conversations.models import Workspace
+from app.features.workspaces.models import Workspace
 from app.features.operations.schemas import validate_path
 from app.workers import quotas
 
@@ -121,7 +121,7 @@ class LocalWorkspace:
         self.path = self.base / str(workspace.id)
 
     @contextmanager
-    def open(self, conversation: UUID | None):
+    def open(self, session_uuid: UUID | None):
         pending = self.workspace.state == "pending"
         if pending:
             self.path.mkdir(mode=0o700, exist_ok=True)
@@ -130,30 +130,30 @@ class LocalWorkspace:
             usage = quotas.assign(fd, self.workspace.project_id, self.settings.max_saved_bytes,
                                   self.settings.max_saved_files, create=pending)
             if pending:
-                # Sticky root protects the root-owned conversation and skill namespaces.
-                for name in ("conversations", ".skills", "projects", "shared"):
-                    with directory(fd, [name], create=True, managed=name in ("conversations", ".skills")):
+                # Sticky root protects the root-owned session and skill namespaces.
+                for name in ("sessions", ".skills", "projects", "shared"):
+                    with directory(fd, [name], create=True, managed=name in ("sessions", ".skills")):
                         pass
                 os.fchmod(fd, 0o1777)
                 logging.info("workspace_allocated id=%s project=%d", self.workspace.id, self.workspace.project_id)
-            if conversation is not None:
-                with directory(fd, ["conversations"]) as parent:
-                    with directory(parent, [str(conversation)], create=True):
+            if session_uuid is not None:
+                with directory(fd, ["sessions"]) as parent:
+                    with directory(parent, [str(session_uuid)], create=True):
                         pass
             yield fd, usage
         finally:
             os.close(fd)
 
-    def purge(self, conversation: UUID | None):
+    def purge(self, session_uuid: UUID | None):
         parent = os.open(self.base, DIRECTORY)
         try:
-            if conversation is None:
+            if session_uuid is None:
                 remove_tree(parent, str(self.workspace.id))
                 quotas.clear(parent, self.workspace.project_id)
             else:
                 try:
-                    with directory(parent, [str(self.workspace.id), "conversations"]) as conversations:
-                        remove_tree(conversations, str(conversation))
+                    with directory(parent, [str(self.workspace.id), "sessions"]) as sessions:
+                        remove_tree(sessions, str(session_uuid))
                 except FileNotFoundError:
                     pass
         finally:

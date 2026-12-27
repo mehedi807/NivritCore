@@ -34,7 +34,7 @@ class ServiceSettings(DatabaseSettings):
     per_worker_slots: int = Field(default=1, ge=1, le=128)
     worker_heartbeat_seconds: int = Field(default=5, ge=1, le=300)
     worker_stale_seconds: int = Field(default=60, ge=1, le=3600)
-    max_queued_per_conversation: int = Field(default=8, ge=1, le=128)
+    max_queued_per_session: int = Field(default=8, ge=1, le=128)
     retry_after_seconds: int = Field(default=2, ge=1, le=60)
     retention_days: int = Field(default=30, ge=1, le=3650)
     max_file_bytes: int = Field(default=200_000_000, ge=1, le=5_000_000_000)
@@ -42,7 +42,7 @@ class ServiceSettings(DatabaseSettings):
     max_saved_files: int = Field(default=2048, ge=1, le=8192)
     max_run_seconds: int = Field(default=300, ge=1, le=3600)
     max_output_bytes: int = Field(default=65_536, ge=1, le=1_048_576)
-    per_user_slots: int = Field(default=2, ge=1, le=128)
+    per_workspace_slots: int = Field(default=2, ge=1, le=128)
     file_slots: int = Field(default=1, ge=1, le=128)
     transfer_slots: int = Field(default=1, ge=1, le=128)
 

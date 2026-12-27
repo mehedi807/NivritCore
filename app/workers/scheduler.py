@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import aliased
 
-from app.features.conversations.models import Conversation, Workspace
+from app.features.workspaces.models import WorkspaceSession, Workspace
 from app.features.operations import jobs
 from app.features.operations.models import Operation, Worker
 from app.features.operations.service import healthy, lock_queue
@@ -24,14 +24,14 @@ async def claim(sessions, settings, worker_id):
             return None
         earlier = aliased(Operation)
         prior = select(earlier.id).where(
-            earlier.conversation_id == Operation.conversation_id,
+            earlier.session_id == Operation.session_id,
             or_(earlier.status == "running",
                 (earlier.status == "queued") & (earlier.queue_position < Operation.queue_position)),
         ).exists()
         running = (await session.execute(
-            select(Operation.worker_id, Conversation.workspace_id, Operation.kind,
+            select(Operation.worker_id, WorkspaceSession.workspace_id, Operation.kind,
                    Operation.payload.has_key("skill_prefix").label("skill"))
-            .join(Conversation).where(Operation.status == "running")
+            .join(WorkspaceSession).where(Operation.status == "running")
         )).all()
         local = [row for row in running if row.worker_id == worker_id]
         executions = Counter(row.workspace_id for row in local if row.kind == "run")
@@ -42,7 +42,7 @@ async def claim(sessions, settings, worker_id):
         allowed = []
         if (sum(executions.values()) < worker.capacity
                 and sum(row.kind == "run" for row in running) < settings.total_worker_slots):
-            full = [key for key, count in executions.items() if count >= settings.per_user_slots]
+            full = [key for key, count in executions.items() if count >= settings.per_workspace_slots]
             installing = [row.workspace_id for row in local if row.skill]
             can_import = and_(transfers < settings.transfer_slots, Workspace.id.not_in(installing))
             allowed.append(and_(Operation.kind == "run", Workspace.id.not_in(full), or_(~skill, can_import)))
@@ -53,7 +53,7 @@ async def claim(sessions, settings, worker_id):
         if not allowed:
             return None
         picked = (await session.execute(
-            select(Operation, Workspace).select_from(Operation).join(Conversation).join(Workspace)
+            select(Operation, Workspace).select_from(Operation).join(WorkspaceSession).join(Workspace)
             .where(
                 Workspace.host_id == worker.host_id, Operation.status == "queued",
                 Operation.available_at <= func.now(), ~prior, or_(*allowed),
