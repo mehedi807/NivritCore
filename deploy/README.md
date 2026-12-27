@@ -83,7 +83,7 @@ Each workspace can reuse a warm container until idle expiry or eviction. A concu
 
 ## Multi-VPS deployment
 
-Deploy matching API, worker and sandbox versions. Set `NIVRITCORE_SANDBOX_IMAGE` to the matching image tag. Point every host to the same PostgreSQL database. Workers claim work only for their host UUID. Disconnected hosts keep their assignments.
+Deploy the API and worker from the same release. Set `NIVRITCORE_SANDBOX_IMAGE` to a compatible sandbox image with its own version tag. Point every host to the same PostgreSQL database. Workers claim work only for their host UUID. Disconnected hosts keep their assignments.
 
 ## Reverse proxies
 
@@ -124,12 +124,12 @@ Use `--keep`, record the workspace and session IDs, restart the worker, and run 
 
 ### Release checks
 
-On a disposable Linux host with Docker, runsc, sudo and ext4 tools, use the project images and a temporary loop-mounted filesystem. The script creates a new image file and a temporary PostgreSQL container. It checks restart, concurrency, timeouts, workspace deletion, isolation, quotas and local operation with R2 disabled.
+On a disposable Linux host with Docker, runsc, sudo and ext4 tools, test the worker with the sandbox image selected for deployment. The script creates a new image file and a temporary PostgreSQL container. It checks restart, concurrency, timeouts, workspace deletion, isolation, quotas and local operation with R2 disabled.
 
 ```sh
 docker build --target worker -t nivritcore-worker:test .
-docker build -f sandbox/Dockerfile -t nivritcore-sandbox:test .
-SANDBOX_IMAGE=nivritcore-sandbox:test bash tests/runtime.sh
+docker pull "$NIVRITCORE_SANDBOX_IMAGE"
+SANDBOX_IMAGE="$NIVRITCORE_SANDBOX_IMAGE" bash tests/runtime.sh
 ```
 
 For comparison, run the v0.6.0 benchmark script on the same otherwise idle test worker against each release sequentially. Use separate disposable databases and storage, enable R2 for v0.5.8, set `SANDBOX_IDLE_SECONDS=10` for both and keep CPU and memory settings equal. Pass the block device name containing the workspace. Save JSON output for each version and compare repeated samples at 0, 10 and 400 MB. Disk counters are host device deltas and may include unrelated or delayed I/O.

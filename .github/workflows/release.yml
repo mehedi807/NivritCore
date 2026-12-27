@@ -11,35 +11,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: nivritcore
-          POSTGRES_PASSWORD: test-password
-          POSTGRES_DB: nivritcore_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U nivritcore -d nivritcore_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      DATABASE_URL: postgresql+asyncpg://nivritcore:test-password@127.0.0.1:5432/nivritcore_test
-      NIVRITCORE_TEST_DATABASE_URL: postgresql+asyncpg://nivritcore:test-password@127.0.0.1:5432/nivritcore_test
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Migrate test database
-        run: alembic upgrade head
-      - name: Run tests
-        run: python -m unittest discover -s tests -v
+    uses: ./.github/workflows/ci.yml
 
   build:
     needs: test
@@ -62,46 +34,6 @@ jobs:
 
       - name: Compute lowercase image owner
         run: echo "OWNER=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-
-      - name: Build sandbox candidate
-        id: sandbox
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: sandbox/Dockerfile
-          platforms: ${{ env.PLATFORMS }}
-          outputs: type=image,name=ghcr.io/${{ env.OWNER }}/nivritcore-sandbox,push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=sandbox
-          cache-to: type=gha,mode=max,scope=sandbox
-
-      - name: Install gVisor on the disposable runner
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          base="https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)"
-          curl -fsSLO "$base/gvisor.tar.zstd"
-          curl -fsSLO "$base/gvisor.tar.zstd.sha512"
-          sha512sum -c gvisor.tar.zstd.sha512
-          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
-          sudo /usr/local/bin/runsc install
-          sudo systemctl reload docker
-
-      - name: Verify candidate digest with PostgreSQL, gVisor and ext4 project quotas
-        env:
-          DIGEST: ${{ steps.sandbox.outputs.digest }}
-        run: |
-          set -euo pipefail
-          export SANDBOX_IMAGE="ghcr.io/$OWNER/nivritcore-sandbox@$DIGEST"
-          docker pull "$SANDBOX_IMAGE"
-          docker build --target worker -t nivritcore-worker:test .
-          bash tests/runtime.sh
-
-      - name: Publish verified sandbox
-        env:
-          DIGEST: ${{ steps.sandbox.outputs.digest }}
-        run: |
-          image="ghcr.io/$OWNER/nivritcore-sandbox"
-          docker buildx imagetools create -t "$image:$GITHUB_REF_NAME" -t "$image:latest" "$image@$DIGEST"
 
       - name: Build and push API image
         uses: docker/build-push-action@v7

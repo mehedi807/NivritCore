@@ -56,7 +56,9 @@ Poll the operation URL returned in `Location`. Once the run succeeds, submit a f
 ## CI and releases
 
 - Unit tests run on pull requests and pushes to `main`.
-- A `v*` release tag builds the sandbox and verifies its digest with gVisor, disposable PostgreSQL and ext4 project quotas on amd64. The workflow publishes matching `nivritcore-api`, `nivritcore-worker` and `nivritcore-sandbox` images to GHCR.
+- Push a `v*` tag such as `v0.6.4` to build and publish only `nivritcore-api` and `nivritcore-worker` to GHCR. Keep the current sandbox version when it remains compatible.
+- When sandbox inputs change, push a dedicated tag such as `sandbox-v0.6.5`. This publishes only `nivritcore-sandbox:v0.6.5` and `:latest`. Choose a fresh image version to avoid overwriting an existing release.
+- Both workflows run PostgreSQL tests and validate Compose. The sandbox workflow also tests the candidate digest with a local test worker, gVisor and ext4 project quotas on amd64 before publishing the tags.
 - To include `linux/arm64` on future releases, set the repository variable `BUILD_ARM64` to `true` under Settings → Secrets and variables → Actions → Variables before pushing the tag.
 - After the first release, make each package public once under Settings → Packages → package → Change visibility. Private packages require a `read:packages` token to pull.
 - Run the live artifact and benchmark suites on a disposable full stack before deployment.
