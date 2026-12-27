@@ -78,13 +78,11 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          for binary in runsc containerd-shim-runsc-v1; do
-            base="https://storage.googleapis.com/gvisor/releases/release/latest/x86_64"
-            curl -fsSLO "$base/$binary"
-            curl -fsSLO "$base/$binary.sha512"
-            sha512sum -c "$binary.sha512"
-            sudo install -m 755 "$binary" /usr/local/bin/
-          done
+          base="https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)"
+          curl -fsSLO "$base/gvisor.tar.zstd"
+          curl -fsSLO "$base/gvisor.tar.zstd.sha512"
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
           sudo /usr/local/bin/runsc install
           sudo systemctl reload docker
 
