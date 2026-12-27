@@ -58,7 +58,7 @@ class Pool:
                 if keep:
                     self.idle[key] = (container, time.monotonic())
                     container = None
-                    if len(self.idle) > self.settings.max_idle_containers:
+                    if len(self.idle) > self.settings.max_idle_containers_per_worker:
                         key, (container, _) = self.idle.popitem(last=False)
                 if container:
                     self.retiring[container] = key

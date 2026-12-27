@@ -44,11 +44,13 @@ async def claim(sessions, settings, worker_id):
                 and sum(row.kind == "run" for row in running) < settings.total_worker_slots):
             full = [key for key, count in executions.items() if count >= settings.per_workspace_slots]
             installing = [row.workspace_id for row in local if row.skill]
-            can_import = and_(transfers < settings.transfer_slots, Workspace.id.not_in(installing))
+            can_import = and_(
+                transfers < settings.max_concurrent_file_transfers, Workspace.id.not_in(installing)
+            )
             allowed.append(and_(Operation.kind == "run", Workspace.id.not_in(full), or_(~skill, can_import)))
-        if transfers < settings.transfer_slots:
+        if transfers < settings.max_concurrent_file_transfers:
             allowed.append(Operation.kind.in_(jobs.TRANSFERS))
-        if files < settings.file_slots:
+        if files < settings.max_concurrent_file_operations:
             allowed.append(Operation.kind.not_in(("run", *jobs.TRANSFERS)))
         if not allowed:
             return None

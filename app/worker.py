@@ -36,7 +36,12 @@ async def main():
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stopping.set)
         loop.set_default_executor(ThreadPoolExecutor(
-            max_workers=settings.per_worker_slots + settings.file_slots + settings.transfer_slots + 3
+            max_workers=(
+                settings.per_worker_slots
+                + settings.max_concurrent_file_operations
+                + settings.max_concurrent_file_transfers
+                + 3
+            )
         ))
         sandbox.reconcile(settings, host_id)
         free = quotas.check(settings)

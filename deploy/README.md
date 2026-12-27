@@ -63,9 +63,9 @@ Budget SSD space for persistent workspaces plus concurrent transfers. Hard limit
 | `TOTAL_WORKER_SLOTS` | 1 concurrent run across workers |
 | `PER_WORKER_SLOTS` | 1 concurrent run per worker |
 | `PER_WORKSPACE_SLOTS` | 2 runs, subject to both limits above |
-| `MAX_IDLE_CONTAINERS` | 1 per worker |
-| `FILE_SLOTS` | 1 concurrent local file operation per worker |
-| `TRANSFER_SLOTS` | 1 concurrent transfer job per worker |
+| `MAX_IDLE_CONTAINERS_PER_WORKER` | 1 per worker |
+| `MAX_CONCURRENT_FILE_OPERATIONS` | 1 concurrent local file operation per worker |
+| `MAX_CONCURRENT_FILE_TRANSFERS` | 1 concurrent transfer job per worker |
 | `EXPORT_RETENTION_DAYS` | 1 day |
 | `WORKER_HEARTBEAT_SECONDS` | 5 |
 | `WORKER_STALE_SECONDS` | 60 |

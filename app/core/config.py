@@ -43,8 +43,8 @@ class ServiceSettings(DatabaseSettings):
     max_run_seconds: int = Field(default=300, ge=1, le=3600)
     max_output_bytes: int = Field(default=65_536, ge=1, le=1_048_576)
     per_workspace_slots: int = Field(default=2, ge=1, le=128)
-    file_slots: int = Field(default=1, ge=1, le=128)
-    transfer_slots: int = Field(default=1, ge=1, le=128)
+    max_concurrent_file_operations: int = Field(default=1, ge=1, le=128)
+    max_concurrent_file_transfers: int = Field(default=1, ge=1, le=128)
 
     @model_validator(mode="after")
     def validate_limits(self) -> "ServiceSettings":
@@ -54,7 +54,7 @@ class ServiceSettings(DatabaseSettings):
 
 
 class WorkerSettings(ServiceSettings):
-    max_idle_containers: int = Field(default=1, ge=0, le=128)
+    max_idle_containers_per_worker: int = Field(default=1, ge=0, le=128)
     export_retention_days: int = Field(default=1, ge=1, le=3650)
     s3_endpoint_url: str | None = None
     s3_bucket: str | None = None
